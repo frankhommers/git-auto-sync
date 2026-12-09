@@ -36,6 +36,12 @@ public class MainWindowViewModel : ViewModelBase
 
   private bool _uiReady = false;
   private bool _shouldAutoStart = false;
+  private readonly string? _explicitConfigFilePath;
+
+  private static readonly string DefaultDaemonConfigPath = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+    ".git-auto-sync",
+    "config.toml");
 
   private static readonly string SettingsFilePath = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
@@ -50,24 +56,6 @@ public class MainWindowViewModel : ViewModelBase
     RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "Reveal in Finder"
     : RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "Reveal in Explorer"
     : "Reveal in Files";
-
-  private string _logText = "";
-
-  public string LogText
-  {
-    get => _logText;
-    set
-    {
-      if (Dispatcher.UIThread.CheckAccess())
-      {
-        this.RaiseAndSetIfChanged(ref _logText, value);
-      }
-      else
-      {
-        Dispatcher.UIThread.Post(() => this.RaiseAndSetIfChanged(ref _logText, value));
-      }
-    }
-  }
 
   public string ConfigFilePath
   {
@@ -232,7 +220,6 @@ public class MainWindowViewModel : ViewModelBase
   public ICommand OpenWithCommand { get; }
   public ICommand ClearLogCommand { get; }
   public ICommand ToggleStartupCommand { get; }
-  public ICommand ShowAboutCommand { get; }
   public ICommand CopyLogCommand { get; }
   public ICommand OpenSponsorLinkCommand { get; }
 
@@ -244,6 +231,7 @@ public class MainWindowViewModel : ViewModelBase
   {
     // Store auto-start flag for later use when UI is ready
     _shouldAutoStart = autoStart;
+    _explicitConfigFilePath = string.IsNullOrWhiteSpace(configFilePath) ? null : configFilePath;
 
     // Initialize daemon services
     _daemonClient = daemonClient;
@@ -252,16 +240,8 @@ public class MainWindowViewModel : ViewModelBase
     // Initialize startup manager
     _startupManager = new StartupManager();
 
-    // Initialize config path - use provided path or default
-    if (!string.IsNullOrEmpty(configFilePath))
-    {
-      ConfigFilePath = configFilePath;
-    }
-    else
-    {
-      string appDirectory = AppContext.BaseDirectory;
-      ConfigFilePath = Path.Combine(appDirectory, "GitAutoSync.toml");
-    }
+    // Initialize config path - use provided path or the daemon's default config path
+    ConfigFilePath = _explicitConfigFilePath ?? DefaultDaemonConfigPath;
 
     // Initialize commands - use thread-safe commands to avoid threading issues
     BrowseConfigCommand = new ThreadSafeCommand(BrowseConfig);
@@ -283,11 +263,11 @@ public class MainWindowViewModel : ViewModelBase
         await StopRepository(repo);
       }
     });
-    RemoveRepoCommand = new ThreadSafeCommand<RepositoryViewModel>(repo =>
+    RemoveRepoCommand = new ThreadSafeCommand<RepositoryViewModel>(async repo =>
     {
       if (repo != null)
       {
-        RemoveRepository(repo);
+        await RemoveRepository(repo);
       }
     });
     RevealRepoCommand = new ThreadSafeCommand<RepositoryViewModel>(async repo =>
@@ -306,7 +286,6 @@ public class MainWindowViewModel : ViewModelBase
     });
     ClearLogCommand = new ThreadSafeCommand(ClearLog);
     ToggleStartupCommand = new ThreadSafeCommand(ToggleStartup);
-    ShowAboutCommand = new ThreadSafeCommand(ShowAbout);
     CopyLogCommand = new ThreadSafeCommand(CopyLog);
     OpenSponsorLinkCommand = new ThreadSafeCommand(OpenSponsorLink);
 
@@ -378,6 +357,26 @@ public class MainWindowViewModel : ViewModelBase
         AddLogEntry("WARNING", "Daemon", $"WebSocket connection failed: {ex.Message}");
       }
 
+      if (!string.IsNullOrEmpty(_explicitConfigFilePath))
+      {
+        try
+        {
+          if (File.Exists(_explicitConfigFilePath))
+          {
+            await _daemonClient.LoadConfigAsync(_explicitConfigFilePath);
+            AddLogEntry("INFO", "Config", $"Loaded config from {_explicitConfigFilePath}");
+          }
+          else
+          {
+            AddLogEntry("WARNING", "Config", $"Specified config file not found: {_explicitConfigFilePath}");
+          }
+        }
+        catch (Exception ex)
+        {
+          AddLogEntry("ERROR", "Config", $"Failed to load specified config: {ex.Message}");
+        }
+      }
+
       try
       {
         await LoadRepositoriesFromDaemon();
@@ -427,7 +426,7 @@ public class MainWindowViewModel : ViewModelBase
             Id = repoDto.Id,
             IsRunning = repoDto.IsRunning,
             Status = repoDto.Status,
-            LastActivity = repoDto.LastActivity?.ToString("HH:mm:ss") ?? "",
+            LastActivity = repoDto.LastActivity?.ToLocalTime().ToString("HH:mm:ss") ?? "",
           };
           Repositories.Add(repoVm);
         }
@@ -460,14 +459,11 @@ public class MainWindowViewModel : ViewModelBase
       {
         switch (evt.Type)
         {
-          case "repository_started":
-            HandleRepositoryStarted(evt.Data);
+          case "status":
+            HandleStatusChanged(evt.Data);
             break;
-          case "repository_stopped":
-            HandleRepositoryStopped(evt.Data);
-            break;
-          case "repository_activity":
-            HandleRepositoryActivity(evt.Data);
+          case "log":
+            HandleDaemonLog(evt.Data);
             break;
           case "repository_added":
             HandleRepositoryAdded(evt.Data);
@@ -484,72 +480,135 @@ public class MainWindowViewModel : ViewModelBase
     });
   }
 
-  private void HandleRepositoryStarted(JsonElement data)
+  private void HandleStatusChanged(JsonElement data)
   {
-    string? id = data.GetProperty("id").GetString();
-    RepositoryViewModel? repo = Repositories.FirstOrDefault(r => r.Id == id);
-    if (repo != null)
+    string? id = GetStringProperty(data, "repositoryId") ?? GetStringProperty(data, "id");
+    if (string.IsNullOrEmpty(id))
     {
-      repo.IsRunning = true;
-      repo.Status = "Running";
-      repo.LastActivity = DateTime.Now.ToString("HH:mm:ss");
-      UpdateComputedProperties();
-      AddLogEntry("INFO", repo.Name, "Repository started");
+      return;
     }
+
+    RepositoryViewModel? repo = Repositories.FirstOrDefault(r => r.Id == id);
+    if (repo is null)
+    {
+      return;
+    }
+
+    bool? isRunning = GetBoolProperty(data, "isRunning");
+    string? status = GetStringProperty(data, "status");
+
+    if (isRunning.HasValue)
+    {
+      repo.IsRunning = isRunning.Value;
+    }
+
+    if (!string.IsNullOrEmpty(status))
+    {
+      repo.Status = status;
+    }
+
+    repo.LastActivity = DateTime.Now.ToString("HH:mm:ss");
+    UpdateComputedProperties();
   }
 
-  private void HandleRepositoryStopped(JsonElement data)
+  private void HandleDaemonLog(JsonElement data)
   {
-    string? id = data.GetProperty("id").GetString();
-    RepositoryViewModel? repo = Repositories.FirstOrDefault(r => r.Id == id);
-    if (repo != null)
-    {
-      repo.IsRunning = false;
-      repo.Status = "Stopped";
-      repo.LastActivity = DateTime.Now.ToString("HH:mm:ss");
-      UpdateComputedProperties();
-      AddLogEntry("INFO", repo.Name, "Repository stopped");
-    }
-  }
+    string repository = GetStringProperty(data, "repository") ?? "Daemon";
+    string level = (GetStringProperty(data, "level") ?? "INFO").ToUpperInvariant();
+    string message = GetStringProperty(data, "message") ?? "";
 
-  private void HandleRepositoryActivity(JsonElement data)
-  {
-    string? id = data.GetProperty("id").GetString();
-    string message = data.GetProperty("message").GetString() ?? "";
-    RepositoryViewModel? repo = Repositories.FirstOrDefault(r => r.Id == id);
+    RepositoryViewModel? repo = Repositories.FirstOrDefault(r =>
+      string.Equals(r.Name, repository, StringComparison.OrdinalIgnoreCase));
     if (repo != null)
     {
       repo.LastActivity = DateTime.Now.ToString("HH:mm:ss");
-      AddLogEntry("INFO", repo.Name, message);
     }
+
+    AddLogEntry(level, repository, message);
   }
 
   private void HandleRepositoryAdded(JsonElement data)
   {
-    string id = data.GetProperty("id").GetString() ?? "";
-    string name = data.GetProperty("name").GetString() ?? "";
-    string path = data.GetProperty("path").GetString() ?? "";
+    string id = GetStringProperty(data, "id") ?? "";
+    if (string.IsNullOrEmpty(id) || Repositories.Any(r => r.Id == id))
+    {
+      return;
+    }
+
+    string name = GetStringProperty(data, "name") ?? "";
+    string path = GetStringProperty(data, "path") ?? "";
+    bool isRunning = GetBoolProperty(data, "isRunning") ?? true;
+    string status = GetStringProperty(data, "status") ?? (isRunning ? "Running" : "Stopped");
 
     RepositoryViewModel repoVm = new(name, path)
     {
       Id = id,
-      Status = "Stopped",
+      IsRunning = isRunning,
+      Status = status,
+      LastActivity = DateTime.Now.ToString("HH:mm:ss"),
     };
     Repositories.Add(repoVm);
     UpdateComputedProperties();
-    AddLogEntry("INFO", name, "Repository added");
   }
 
   private void HandleRepositoryRemoved(JsonElement data)
   {
-    string? id = data.GetProperty("id").GetString();
+    string? id = GetStringProperty(data, "repositoryId") ?? GetStringProperty(data, "id");
     RepositoryViewModel? repo = Repositories.FirstOrDefault(r => r.Id == id);
     if (repo != null)
     {
       Repositories.Remove(repo);
       UpdateComputedProperties();
-      AddLogEntry("INFO", repo.Name, "Repository removed");
     }
+  }
+
+  private static string? GetStringProperty(JsonElement element, string propertyName)
+  {
+    if (element.ValueKind != JsonValueKind.Object)
+    {
+      return null;
+    }
+
+    if (element.TryGetProperty(propertyName, out JsonElement prop) && prop.ValueKind == JsonValueKind.String)
+    {
+      return prop.GetString();
+    }
+
+    foreach (JsonProperty jsonProp in element.EnumerateObject())
+    {
+      if (string.Equals(jsonProp.Name, propertyName, StringComparison.OrdinalIgnoreCase) &&
+          jsonProp.Value.ValueKind == JsonValueKind.String)
+      {
+        return jsonProp.Value.GetString();
+      }
+    }
+
+    return null;
+  }
+
+  private static bool? GetBoolProperty(JsonElement element, string propertyName)
+  {
+    if (element.ValueKind != JsonValueKind.Object)
+    {
+      return null;
+    }
+
+    if (element.TryGetProperty(propertyName, out JsonElement prop) &&
+        (prop.ValueKind == JsonValueKind.True || prop.ValueKind == JsonValueKind.False))
+    {
+      return prop.GetBoolean();
+    }
+
+    foreach (JsonProperty jsonProp in element.EnumerateObject())
+    {
+      if (string.Equals(jsonProp.Name, propertyName, StringComparison.OrdinalIgnoreCase) &&
+          (jsonProp.Value.ValueKind == JsonValueKind.True || jsonProp.Value.ValueKind == JsonValueKind.False))
+      {
+        return jsonProp.Value.GetBoolean();
+      }
+    }
+
+    return null;
   }
 
   private async Task BrowseConfig()
@@ -649,13 +708,18 @@ public class MainWindowViewModel : ViewModelBase
           {
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
-              RepositoryViewModel repoVm = new(repoDto.Name, repoDto.Path)
+              if (!Repositories.Any(r => r.Id == repoDto.Id))
               {
-                Id = repoDto.Id,
-                IsRunning = repoDto.IsRunning,
-                Status = repoDto.Status,
-              };
-              Repositories.Add(repoVm);
+                RepositoryViewModel repoVm = new(repoDto.Name, repoDto.Path)
+                {
+                  Id = repoDto.Id,
+                  IsRunning = repoDto.IsRunning,
+                  Status = repoDto.Status,
+                  LastActivity = repoDto.LastActivity?.ToLocalTime().ToString("HH:mm:ss") ?? DateTime.Now.ToString("HH:mm:ss"),
+                };
+                Repositories.Add(repoVm);
+              }
+
               StatusMessage = $"Added repository: {repoName}";
               UpdateComputedProperties();
             });
@@ -790,7 +854,7 @@ public class MainWindowViewModel : ViewModelBase
     }
   }
 
-  private async void RemoveRepository(RepositoryViewModel repo)
+  private async Task RemoveRepository(RepositoryViewModel repo)
   {
     try
     {
@@ -831,7 +895,7 @@ public class MainWindowViewModel : ViewModelBase
           && desktop.MainWindow is { } window
           && TopLevel.GetTopLevel(window)?.Launcher is { } launcher)
       {
-        await launcher.LaunchUriAsync(new Uri($"file://{repo.Path}"));
+        await launcher.LaunchDirectoryInfoAsync(new DirectoryInfo(repo.Path));
         AddLogEntry("INFO", repo.Name, $"Revealed in file manager: {repo.Path}");
       }
     }
@@ -913,7 +977,8 @@ public class MainWindowViewModel : ViewModelBase
 
       if (clipboard != null)
       {
-        await clipboard.SetTextAsync(LogText);
+        string logText = BuildLogText();
+        await clipboard.SetTextAsync(logText);
         AddLogEntry("INFO", "Application", "Log copied to clipboard");
       }
     }
@@ -926,7 +991,6 @@ public class MainWindowViewModel : ViewModelBase
   private void ClearLog()
   {
     LogEntries.Clear();
-    LogText = "";
     AddLogEntry("INFO", "Application", "Log cleared");
   }
 
@@ -1083,12 +1147,9 @@ public class MainWindowViewModel : ViewModelBase
     {
       LogEntries.RemoveAt(LogEntries.Count - 1);
     }
-
-    // Rebuild plain-text log for the TextBox (newest first)
-    RebuildLogText();
   }
 
-  private void RebuildLogText()
+  private string BuildLogText()
   {
     StringBuilder sb = new();
     foreach (LogEntryViewModel e in LogEntries)
@@ -1096,10 +1157,10 @@ public class MainWindowViewModel : ViewModelBase
       sb.AppendLine($"{e.Timestamp:HH:mm:ss} {e.Level,-7} {e.Repository,-15} {e.Message}");
     }
 
-    LogText = sb.ToString();
+    return sb.ToString();
   }
 
-  private async void SaveConfig()
+  private async Task SaveConfig()
   {
     try
     {
@@ -1117,23 +1178,6 @@ public class MainWindowViewModel : ViewModelBase
     catch (Exception ex)
     {
       AddLogEntry("ERROR", "Config", $"Failed to save configuration: {ex.Message}");
-    }
-  }
-
-  private void ShowAbout()
-  {
-    try
-    {
-      string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "Unknown";
-      string aboutMessage =
-        $"GitAutoSync v{version} - A cross-platform Git repository synchronization tool. Built with Avalonia UI and .NET {Environment.Version.Major}";
-
-      AddLogEntry("INFO", "Application", "About dialog requested");
-      AddLogEntry("INFO", "Application", aboutMessage);
-    }
-    catch (Exception ex)
-    {
-      AddLogEntry("ERROR", "Application", $"Failed to show about dialog: {ex.Message}");
     }
   }
 

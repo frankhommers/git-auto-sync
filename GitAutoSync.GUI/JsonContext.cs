@@ -12,5 +12,7 @@ namespace GitAutoSync.GUI;
 [JsonSerializable(typeof(DaemonEvent))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
 [JsonSerializable(typeof(AppSettings))]
-[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSourceGenerationOptions(
+  PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+  PropertyNameCaseInsensitive = true)]
 public partial class AppJsonContext : JsonSerializerContext;

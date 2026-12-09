@@ -17,3 +17,15 @@ public record StatusEventData(
   bool IsRunning,
   string Status
 );
+
+public record RepositoryAddedEventData(
+  string Id,
+  string Name,
+  string Path,
+  bool IsRunning,
+  string Status
+);
+
+public record RepositoryRemovedEventData(
+  string RepositoryId
+);

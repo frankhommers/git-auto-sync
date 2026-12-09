@@ -5,6 +5,7 @@ using Avalonia.Markup.Xaml;
 using GitAutoSync.GUI.Services;
 using GitAutoSync.GUI.ViewModels;
 using GitAutoSync.GUI.Views;
+using Serilog;
 
 namespace GitAutoSync.GUI;
 
@@ -12,6 +13,7 @@ public partial class App : Application
 {
   private TrayIconManager? _trayIconManager;
   private DaemonLifecycle? _daemonLifecycle;
+  private DaemonClient? _daemonClient;
 
   public override void Initialize()
   {
@@ -19,13 +21,14 @@ public partial class App : Application
     Name = "Git Auto Sync";
   }
 
-  public override async void OnFrameworkInitializationCompleted()
+  public override void OnFrameworkInitializationCompleted()
   {
     if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
     {
       // Parse command line arguments
       string? configFilePath = null;
       bool autoStart = false;
+      bool startMinimized = false;
 
       string[] args = Program.CommandLineArgs;
       for (int i = 0; i < args.Length; i++)
@@ -39,15 +42,20 @@ public partial class App : Application
           case "--auto-start":
             autoStart = true;
             break;
+          case "--minimized":
+            startMinimized = true;
+            break;
         }
       }
 
+      desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+
       // Initialize daemon services
-      DaemonClient daemonClient = new();
+      _daemonClient = new DaemonClient();
       DaemonWebSocketClient webSocketClient = new();
 
       // Ensure daemon is running BEFORE creating the ViewModel
-      _daemonLifecycle = new DaemonLifecycle(daemonClient);
+      _daemonLifecycle = new DaemonLifecycle(_daemonClient);
 
       AppDomain.CurrentDomain.ProcessExit += (_, _) =>
       {
@@ -55,16 +63,17 @@ public partial class App : Application
         _daemonLifecycle?.Dispose();
       };
 
-      MainWindowViewModel viewModel = new(daemonClient, webSocketClient, configFilePath, autoStart);
+      MainWindowViewModel viewModel = new(_daemonClient, webSocketClient, configFilePath, autoStart);
 
-      desktop.MainWindow = new MainWindow
+      MainWindow mainWindow = new(startMinimized)
       {
         DataContext = viewModel,
       };
+      desktop.MainWindow = mainWindow;
 
       // Initialize tray icon
       _trayIconManager = new TrayIconManager();
-      _trayIconManager.Initialize(desktop.MainWindow, daemonClient);
+      _trayIconManager.Initialize(desktop.MainWindow, _daemonClient);
 
       // Clean up on application exit
       desktop.ShutdownRequested += (_, _) =>
@@ -80,6 +89,7 @@ public partial class App : Application
         _trayIconManager?.Dispose();
         viewModel.Dispose();
         _daemonLifecycle?.Dispose();
+        _daemonClient?.Dispose();
       };
 
       // Start daemon and connect ViewModel AFTER window is shown
@@ -91,17 +101,32 @@ public partial class App : Application
 
   private async Task InitializeDaemonAsync(MainWindowViewModel viewModel)
   {
-    bool daemonReady = await _daemonLifecycle!.EnsureDaemonRunningAsync();
-    viewModel.OnDaemonReady(daemonReady);
+    try
+    {
+      bool daemonReady = await _daemonLifecycle!.EnsureDaemonRunningAsync();
+      viewModel.OnDaemonReady(daemonReady);
+    }
+    catch (Exception ex)
+    {
+      Log.Error(ex, "Unexpected error while initializing daemon");
+      viewModel.OnDaemonReady(false);
+    }
   }
 
   private async void AboutMenuItem_OnClick(object? sender, EventArgs e)
   {
-    if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop &&
-        desktop.MainWindow != null)
+    try
     {
-      AboutWindow aboutWindow = new();
-      await aboutWindow.ShowDialog(desktop.MainWindow);
+      if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop &&
+          desktop.MainWindow != null)
+      {
+        AboutWindow aboutWindow = new();
+        await aboutWindow.ShowDialog(desktop.MainWindow);
+      }
+    }
+    catch (Exception ex)
+    {
+      Log.Warning(ex, "Failed to open About window");
     }
   }
 
@@ -118,3 +143,4 @@ public partial class App : Application
     }
   }
 }
+

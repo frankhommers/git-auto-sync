@@ -61,4 +61,32 @@ public class JsonSerializationTests
         Assert.Equal("Stopped", dto.Status);
     }
 
+    [Fact]
+    public void GUI_DaemonEvent_DeserializesCamelCaseStatusEvent()
+    {
+        string json = """{"type":"status","timestamp":"2026-01-01T12:00:00Z","data":{"repositoryId":"repo-1","isRunning":true,"status":"Running"}}""";
+
+        var ev = JsonSerializer.Deserialize(json, AppJsonContext.Default.DaemonEvent);
+
+        Assert.NotNull(ev);
+        Assert.Equal("status", ev!.Type);
+        Assert.Equal("repo-1", ev.Data.GetProperty("repositoryId").GetString());
+        Assert.True(ev.Data.GetProperty("isRunning").GetBoolean());
+        Assert.Equal("Running", ev.Data.GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public void GUI_DaemonEvent_DeserializesLogEvent()
+    {
+        string json = """{"type":"log","timestamp":"2026-01-01T12:00:00Z","data":{"repository":"docs","level":"INFO","message":"Synchronizing"}}""";
+
+        var ev = JsonSerializer.Deserialize(json, AppJsonContext.Default.DaemonEvent);
+
+        Assert.NotNull(ev);
+        Assert.Equal("log", ev!.Type);
+        Assert.Equal("docs", ev.Data.GetProperty("repository").GetString());
+        Assert.Equal("INFO", ev.Data.GetProperty("level").GetString());
+        Assert.Equal("Synchronizing", ev.Data.GetProperty("message").GetString());
+    }
+
 }

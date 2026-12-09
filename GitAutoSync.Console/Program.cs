@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security;
 using System.Text.RegularExpressions;
 using Cocona;
 using Cocona.Builder;
@@ -26,12 +27,20 @@ internal class Program
         "[{Timestamp:yyyy-MM-dd HH:mm:ss.fff} {Level:u3} {RepositoryName}] {Message:lj}{NewLine}{Exception}")
       .MinimumLevel.Debug()
       .CreateLogger();
+
+    await ShellEnvironmentService.ResolveAsync();
+
     CoconaAppBuilder builder = CoconaApp.CreateBuilder(args, ConfigureCocona);
     builder.Host.UseSerilog();
     CoconaApp app = builder.Build();
     try
     {
       await app.RunAsync<Program>();
+    }
+    catch (OperationCanceledException)
+    {
+      Log.Logger.Information("GitAutoSync Console stopped");
+      return 0;
     }
     catch (Exception ex)
     {
@@ -51,34 +60,6 @@ internal class Program
     options.EnableShellCompletionSupport = true;
   }
 
-  private static bool MatchesHostname(List<string> hosts)
-  {
-    if (!hosts.Any())
-    {
-      return true;
-    }
-
-    string machineName = Environment.MachineName;
-
-    // First try exact match
-    if (hosts.Contains(machineName))
-    {
-      return true;
-    }
-
-    // If no exact match and machine name contains a dot, try stripping the domain part
-    if (machineName.Contains('.'))
-    {
-      string shortName = machineName.Split('.')[0];
-      if (hosts.Contains(shortName))
-      {
-        return true;
-      }
-    }
-
-    return false;
-  }
-
   public async Task RunAsync(
     [FromService] ILogger<Program> logger,
     [FromService] IServiceProvider sp,
@@ -92,22 +73,19 @@ internal class Program
   {
     logger.LogInformation("Starting GitAutoSync Console");
     logger.LogInformation("Resolving config file location");
-    string assemblyFile = Assembly.GetExecutingAssembly().Location;
-    string? dir = Path.GetDirectoryName(assemblyFile);
+    string baseDir = AppContext.BaseDirectory;
     string tomlConfigFile;
-    logger.LogInformation("Reading config");
-    if (configFile == null)
+    if (string.IsNullOrWhiteSpace(configFile))
     {
-      configFile = Path.GetFileNameWithoutExtension(assemblyFile) + ".toml";
+      tomlConfigFile = Path.Combine(baseDir, "GitAutoSync.toml");
     }
-
-    if (dir != null)
+    else if (Path.IsPathRooted(configFile))
     {
-      tomlConfigFile = Path.Combine(dir, configFile);
+      tomlConfigFile = configFile;
     }
     else
     {
-      tomlConfigFile = Path.Combine(configFile);
+      tomlConfigFile = Path.Combine(baseDir, configFile);
     }
 
     logger.LogInformation("Config file location is: {ConfigFile}", tomlConfigFile);
@@ -115,11 +93,11 @@ internal class Program
     if (addToLogin)
     {
       logger.LogInformation("Adding to login");
-      AddToLogin(logger, configFile);
+      AddToLogin(logger, tomlConfigFile);
       return;
     }
 
-    Config config = TomletMain.To<Config>(await File.ReadAllTextAsync(tomlConfigFile));
+    Config config = TomletMain.To<Config>(await File.ReadAllTextAsync(tomlConfigFile, cancellationToken));
 
     NotificationOptions notificationOptions = new()
     {
@@ -134,39 +112,54 @@ internal class Program
 
     List<GitAutoSyncDirectoryWorker> watchers = new();
     List<RepoConfig> repos = config.Repos
-      .Where(repo => MatchesHostname(repo.Hosts)).ToList();
+      .Where(repo => repo.MatchesHost()).ToList();
 
-    logger.LogInformation("Starting watchers");
-    foreach (RepoConfig repoConfig in repos)
+    try
     {
-      if (string.IsNullOrWhiteSpace(repoConfig.Path) || string.IsNullOrWhiteSpace(repoConfig.Name))
+      logger.LogInformation("Starting {RepoCount} watchers", repos.Count);
+      for (int i = 0; i < repos.Count; i++)
       {
-        logger.LogWarning("Repo path or name is empty, skipping");
-        continue;
+        cancellationToken.ThrowIfCancellationRequested();
+        RepoConfig repoConfig = repos[i];
+
+        if (string.IsNullOrWhiteSpace(repoConfig.Path) || string.IsNullOrWhiteSpace(repoConfig.Name))
+        {
+          logger.LogWarning("Repo path or name is empty, skipping");
+          continue;
+        }
+
+        ILogger<GitAutoSyncDirectoryWorker>? subLogger = sp.GetService<ILogger<GitAutoSyncDirectoryWorker>>();
+        if (subLogger == null)
+        {
+          logger.LogError("Failed to get logger for GitAutoSyncDirectoryWorker");
+          continue;
+        }
+
+        using (subLogger.BeginScope(new Dictionary<string, object> {{"RepositoryName", repoConfig.Name}}))
+        {
+          GitAutoSyncDirectoryWorker repoWatcher = new(subLogger, repoConfig.Name, repoConfig.Path, notificationOptions);
+          watchers.Add(repoWatcher);
+        }
+
+        if (i < repos.Count - 1)
+        {
+          logger.LogInformation("Waiting 10 seconds before starting next watcher");
+          await Task.Delay(TimeSpan.FromSeconds(10), cancellationToken);
+        }
       }
 
-      ILogger<GitAutoSyncDirectoryWorker>? subLogger = sp.GetService<ILogger<GitAutoSyncDirectoryWorker>>();
-      if (subLogger == null)
+      while (!cancellationToken.IsCancellationRequested)
       {
-        logger.LogError("Failed to get logger for GitAutoSyncDirectoryWorker");
-        continue;
+        logger.LogInformation("GitAutoSync Console running, press Ctrl-C to quit");
+        await Task.Delay(TimeSpan.FromHours(1), cancellationToken);
       }
-
-      using (IDisposable? scope =
-             subLogger.BeginScope(new Dictionary<string, object> {{"RepositoryName", repoConfig.Name}}))
-      {
-        GitAutoSyncDirectoryWorker repoWatcher = new(subLogger, repoConfig.Name, repoConfig.Path, notificationOptions);
-        watchers.Add(repoWatcher);
-      }
-
-      logger.LogInformation("Waiting 10 seconds before starting next watcher");
-      await Task.Delay(10000);
     }
-
-    while (!cancellationToken.IsCancellationRequested)
+    finally
     {
-      logger.LogInformation("GitAutoSync Console running, press Ctrl-C to quit");
-      await Task.Delay(60 * 60 * 1000, cancellationToken);
+      foreach (GitAutoSyncDirectoryWorker watcher in watchers)
+      {
+        watcher.Dispose();
+      }
     }
   }
 
@@ -202,22 +195,28 @@ internal class Program
 
   private static void AddToLogin(ILogger<Program> logger, string configFile)
   {
-    if (!RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
     {
-      throw new NotImplementedException();
+      AddToLoginWindows(logger, configFile);
+      return;
     }
 
-    // /Users/frankhommers/Library/Logs/JetBrains/Toolbox/launchd-stderr.log
-    AddToLoginWindows(logger, configFile);
-    AddToLoginMacOS(logger, configFile);
+    if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+    {
+      AddToLoginMacOS(logger, configFile);
+      return;
+    }
+
+    throw new PlatformNotSupportedException("Add to login is only supported on Windows and macOS.");
   }
 
   private static void AddToLoginWindows(ILogger<Program> logger, string configFile)
   {
-    logger.LogInformation("Adding to login");
+    logger.LogInformation("Adding to Windows login");
+    string executable = Environment.ProcessPath ?? Assembly.GetExecutingAssembly().Location;
     WindowsShortcut shortcut = new()
     {
-      Path = @Assembly.GetExecutingAssembly().Location,
+      Path = executable,
       ShowCommand = ProcessWindowStyle.Normal,
       Arguments = "--config-file \"" + configFile + "\"",
       Description = "GitAutoSync",
@@ -238,16 +237,22 @@ internal class Program
     string resourceName = "tools.franks.git-auto-sync";
     string plistFileName = $"{resourceName}.plist";
     string plistContent = GetEmbeddedResourceContents(plistFileName);
-    string myExecutable = Regex.Replace(Assembly.GetExecutingAssembly().Location, @"\.dll$", "");
-    plistContent = plistContent.Replace("{executablePath}", myExecutable);
-    plistContent = plistContent.Replace("{stdErrLogFilename}", Path.Combine(logFolder, "GitAutoSync.Error.log"));
-    plistContent = plistContent.Replace("{stdOutLogFilename}", Path.Combine(logFolder, "GitAutoSync.log"));
-    plistContent = plistContent.Replace("{configFile}", configFile);
-    string plistFullFilename = Path.Combine(
+    string myExecutable = Environment.ProcessPath
+                          ?? Regex.Replace(Assembly.GetExecutingAssembly().Location, @"\.dll$", "");
+    plistContent = plistContent.Replace("{executablePath}", SecurityElement.Escape(myExecutable));
+    plistContent = plistContent.Replace(
+      "{stdErrLogFilename}",
+      SecurityElement.Escape(Path.Combine(logFolder, "GitAutoSync.Error.log")));
+    plistContent = plistContent.Replace(
+      "{stdOutLogFilename}",
+      SecurityElement.Escape(Path.Combine(logFolder, "GitAutoSync.log")));
+    plistContent = plistContent.Replace("{configFile}", SecurityElement.Escape(configFile));
+    string launchAgentsDir = Path.Combine(
       Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
       "Library",
-      "LaunchAgents",
-      plistFileName);
+      "LaunchAgents");
+    Directory.CreateDirectory(launchAgentsDir);
+    string plistFullFilename = Path.Combine(launchAgentsDir, plistFileName);
     logger.LogInformation(
       "Plist: Location: {PlistFullFilename}, content: {PlistContent}",
       plistFullFilename,
@@ -275,3 +280,4 @@ internal class Program
     return reader.ReadToEnd();
   }
 }
+

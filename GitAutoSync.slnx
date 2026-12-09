@@ -3,4 +3,6 @@
   <Project Path="GitAutoSync.Core/GitAutoSync.Core.csproj"/>
   <Project Path="GitAutoSync.Daemon/GitAutoSync.Daemon.csproj"/>
   <Project Path="GitAutoSync.GUI/GitAutoSync.GUI.csproj"/>
+  <Project Path="GitAutoSync.Tests/GitAutoSync.Tests.csproj"/>
 </Solution>
+

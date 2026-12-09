@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Text;
 using System.Timers;
 using CliWrap;
@@ -9,18 +8,28 @@ namespace GitAutoSync.Core;
 
 public class GitAutoSyncDirectoryWorker : IDisposable
 {
+  private static readonly NotifyFilters WatchedNotifyFilters =
+    NotifyFilters.Attributes |
+    NotifyFilters.CreationTime |
+    NotifyFilters.DirectoryName |
+    NotifyFilters.FileName |
+    NotifyFilters.LastWrite |
+    NotifyFilters.Security |
+    NotifyFilters.Size;
+
   private readonly ILogger<GitAutoSyncDirectoryWorker> _logger;
   private readonly string _repoName;
   private readonly DirectoryInfo _repoDir;
   private readonly DirectoryInfo _repoGitDir;
   private readonly System.Timers.Timer _afterFileSystemWatcherTimer;
   private readonly System.Timers.Timer _periodicTimer;
-  private readonly ConcurrentQueue<(string? filePath, EventType eventType)> _queue = new();
-  private readonly SemaphoreSlim _queueSemaphore = new(1, 1);
+  private readonly object _queueLock = new();
+  private readonly List<(string? filePath, EventType eventType)> _queue = new();
   private readonly SemaphoreSlim _gitSemaphore = new(1, 1);
+  private readonly CancellationTokenSource _disposeCts = new();
   private readonly FileSystemWatcher _watcher;
   private readonly NotificationOptions? _notificationOptions;
-  private bool _disposed = false;
+  private int _disposed;
 
   public enum EventType
   {
@@ -35,71 +44,90 @@ public class GitAutoSyncDirectoryWorker : IDisposable
     ILogger<GitAutoSyncDirectoryWorker> logger,
     string repoName,
     string repoPath,
-    NotificationOptions? notificationOptions = null)
+    NotificationOptions? notificationOptions = null,
+    TimeSpan? debounceDelay = null,
+    TimeSpan? periodicInterval = null)
   {
     _logger = logger;
     _repoName = repoName;
     _notificationOptions = notificationOptions;
-    logger.LogInformation("Initializing RepoFileSystemWatcher");
+    logger.LogInformation("Initializing RepoFileSystemWatcher for {RepoName}", repoName);
     _repoDir = new DirectoryInfo(FileUtils.GetExactPathName(repoPath));
     _repoGitDir = new DirectoryInfo(FileUtils.GetExactPathName(Path.Combine(_repoDir.FullName, ".git")));
-    _afterFileSystemWatcherTimer = new System.Timers.Timer(new TimeSpan(0, 0, 5));
-    _afterFileSystemWatcherTimer.Elapsed += AfterFileSystemWatcherTimerOnElapsed;
-    _afterFileSystemWatcherTimer.AutoReset = false;
     if (!_repoGitDir.Exists)
     {
-      throw new ArgumentException("Does not contain a .git directory.");
+      throw new ArgumentException("Does not contain a .git directory.", nameof(repoPath));
     }
 
-    _watcher = new FileSystemWatcher(repoPath);
-    _watcher.NotifyFilter = AllNotifyFilters();
+    _afterFileSystemWatcherTimer = new System.Timers.Timer(debounceDelay ?? TimeSpan.FromSeconds(5));
+    _afterFileSystemWatcherTimer.Elapsed += AfterFileSystemWatcherTimerOnElapsed;
+    _afterFileSystemWatcherTimer.AutoReset = false;
+
+    _watcher = new FileSystemWatcher(_repoDir.FullName)
+    {
+      NotifyFilter = WatchedNotifyFilters,
+      IncludeSubdirectories = true,
+    };
     _watcher.Changed += WatcherOnChanged;
     _watcher.Created += WatcherOnCreated;
     _watcher.Deleted += WatcherOnDeleted;
     _watcher.Renamed += WatcherOnRenamed;
     _watcher.Error += WatcherOnError;
-    _watcher.IncludeSubdirectories = true;
     _watcher.EnableRaisingEvents = true;
+
     Enqueue(null, EventType.ForcedCheck);
 
-    _periodicTimer = new System.Timers.Timer(new TimeSpan(0, 5, 0));
+    _periodicTimer = new System.Timers.Timer(periodicInterval ?? TimeSpan.FromMinutes(5));
     _periodicTimer.Elapsed += PeriodicTimerOnElapsed;
     _periodicTimer.AutoReset = true;
     _periodicTimer.Start();
     StartOrRestartAfterFileSystemWatcherTimer();
   }
 
+  private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+  public Task TriggerSyncAsync()
+  {
+    if (IsDisposed)
+    {
+      return Task.CompletedTask;
+    }
+
+    return SynchronizeAsync(new List<(string? filePath, EventType eventType)> { (null, EventType.ForcedCheck) });
+  }
+
   private void PeriodicTimerOnElapsed(object? sender, ElapsedEventArgs e)
   {
+    if (IsDisposed)
+    {
+      return;
+    }
+
     _logger.LogInformation("Periodic timer enqueueing forced check event");
     Enqueue(null, EventType.ForcedCheck);
     SynchronizeIfNeeded();
   }
 
-  private NotifyFilters AllNotifyFilters()
-  {
-    FileSystemWatcher watcher = new();
-    watcher.NotifyFilter = 0;
-    for (int i = 0; i < 32; i++)
-    {
-      try
-      {
-        watcher.NotifyFilter |= (NotifyFilters) (1 << i);
-      }
-      catch
-      {
-        //ignored
-      }
-    }
-
-    return watcher.NotifyFilter;
-  }
-
   private void StartOrRestartAfterFileSystemWatcherTimer()
   {
-    _afterFileSystemWatcherTimer.Stop();
-    _afterFileSystemWatcherTimer.AutoReset = false;
-    _afterFileSystemWatcherTimer.Start();
+    lock (_queueLock)
+    {
+      if (IsDisposed)
+      {
+        return;
+      }
+
+      try
+      {
+        _afterFileSystemWatcherTimer.Stop();
+        _afterFileSystemWatcherTimer.AutoReset = false;
+        _afterFileSystemWatcherTimer.Start();
+      }
+      catch (ObjectDisposedException)
+      {
+        // Worker was disposed concurrently
+      }
+    }
   }
 
   private void AfterFileSystemWatcherTimerOnElapsed(object? sender, ElapsedEventArgs e)
@@ -109,70 +137,93 @@ public class GitAutoSyncDirectoryWorker : IDisposable
 
   private void SynchronizeIfNeeded()
   {
-    _queueSemaphore.Wait();
-    List<(string? filePath, EventType eventType)> list = _queue.ToList();
-    _queue.Clear();
-    _queueSemaphore.Release();
-    if (!list.Any())
+    List<(string? filePath, EventType eventType)> list;
+    lock (_queueLock)
     {
-      return;
+      if (IsDisposed || _queue.Count == 0)
+      {
+        return;
+      }
+
+      list = new List<(string? filePath, EventType eventType)>(_queue);
+      _queue.Clear();
     }
 
-    _ = Task.Run(async () => await SynchronizeAsync(list));
+    _ = Task.Run(() => SynchronizeAsync(list));
   }
 
   private async Task<(CommandResult commandResult, string stdOut, string stdErr)> ExecuteGitAsync(
-    string arguments,
+    IEnumerable<string> arguments,
     bool notifyOnError = true)
   {
-    _logger.LogInformation($"Executing: git {arguments}");
+    string[] argArray = arguments as string[] ?? arguments.ToArray();
+    string displayArgs = string.Join(" ", argArray);
+    _logger.LogInformation("Executing: git {Arguments}", displayArgs);
     StringBuilder sbStdOut = new();
     StringBuilder sbStdErr = new();
     CommandResult statusResult = await Cli
       .Wrap("git")
       .WithValidation(CommandResultValidation.None)
       .WithWorkingDirectory(_repoDir.FullName)
-      .WithArguments(arguments)
+      .WithArguments(argArray)
       .WithStandardOutputPipe(PipeTarget.ToStringBuilder(sbStdOut))
       .WithStandardErrorPipe(PipeTarget.ToStringBuilder(sbStdErr))
-      .ExecuteAsync().ConfigureAwait(false);
-    _logger.LogInformation($"Status: {statusResult.ExitCode}");
+      .ExecuteAsync(_disposeCts.Token)
+      .ConfigureAwait(false);
+    _logger.LogInformation("Status: {ExitCode}", statusResult.ExitCode);
     string stdOut = sbStdOut.ToString();
     string stdErr = sbStdErr.ToString();
     if (!string.IsNullOrWhiteSpace(stdOut))
     {
-      _logger.LogDebug($"Output: {stdOut}");
+      _logger.LogDebug("Output: {Output}", stdOut);
     }
 
     if (!string.IsNullOrWhiteSpace(stdErr))
     {
       if (statusResult.ExitCode != 0)
       {
-        _logger.LogError($"Error: {stdErr}");
+        _logger.LogError("Error: {StdErr}", stdErr);
       }
       else
       {
-        _logger.LogDebug($"Stderr: {stdErr}");
+        _logger.LogDebug("Stderr: {StdErr}", stdErr);
       }
     }
 
     if (statusResult.ExitCode != 0 && notifyOnError)
     {
-      _logger.LogError($"Git error occurred, error executing git {arguments}");
-      Notification.NotifyAsync("GitAutoSync", _repoName, $"Error executing git {arguments}", _notificationOptions)
-        .ConfigureAwait(false)
-        .GetAwaiter().GetResult();
+      _logger.LogError("Git error occurred, error executing git {Arguments}", displayArgs);
+      await NotifySafeAsync("GitAutoSync", _repoName, $"Error executing git {displayArgs}").ConfigureAwait(false);
     }
 
     return (statusResult, stdOut, stdErr);
   }
 
-  private async Task SynchronizeAsync(List<(string? filePath, EventType eventType)> list)
+  private async Task NotifySafeAsync(string title, string subtitle, string message)
   {
-    _logger.LogInformation("Synchronizing");
-    await _gitSemaphore.WaitAsync();
     try
     {
+      await Notification.NotifyAsync(title, subtitle, message, _notificationOptions).ConfigureAwait(false);
+    }
+    catch (Exception ex)
+    {
+      _logger.LogDebug(ex, "Failed to send notification");
+    }
+  }
+
+  private async Task SynchronizeAsync(List<(string? filePath, EventType eventType)> list)
+  {
+    if (IsDisposed)
+    {
+      return;
+    }
+
+    bool acquired = false;
+    try
+    {
+      await _gitSemaphore.WaitAsync(_disposeCts.Token).ConfigureAwait(false);
+      acquired = true;
+
       bool mustProcess = false;
       if (list.Any(s => s.eventType == EventType.ForcedCheck))
       {
@@ -180,12 +231,11 @@ public class GitAutoSyncDirectoryWorker : IDisposable
       }
       else
       {
-        List<(FileSystemInfo, EventType)> fileSystemInfos =
-          list.Where(x => !string.IsNullOrWhiteSpace(x.filePath))
-            .Select(x => (FileUtils.GetFileOrDirectory(x.filePath!), x.eventType))
-            .Where(f => !FileUtils.IsDescendantOfDirectory(_repoGitDir, f.Item1)).ToList();
+        bool hasNonGitChanges = list
+          .Where(x => !string.IsNullOrWhiteSpace(x.filePath))
+          .Any(x => !FileUtils.IsDescendantOfDirectory(_repoGitDir.FullName, x.filePath!));
 
-        if (fileSystemInfos.Any())
+        if (hasNonGitChanges)
         {
           mustProcess = true;
         }
@@ -196,17 +246,15 @@ public class GitAutoSyncDirectoryWorker : IDisposable
         return;
       }
 
-
       _logger.LogInformation("Checking local status");
-      (_, string gitStatusOutput, _) = await ExecuteGitAsync("status --porcelain");
-      // Parse the output of the `status` command to get the list of changed files
+      (_, string gitStatusOutput, _) = await ExecuteGitAsync(["status", "--porcelain"]).ConfigureAwait(false);
       List<(string status, string filePath)> changedOutgoingFiles = ParseStatusOutput(gitStatusOutput);
       _logger.LogInformation("Local: {FileCount} files changed", changedOutgoingFiles.Count);
 
       _logger.LogInformation("Fetching remote status");
-      await ExecuteGitAsync("fetch --prune --all --force --verbose");
+      await ExecuteGitAsync(["fetch", "--prune", "--all", "--force", "--verbose"]).ConfigureAwait(false);
 
-      (bool hasUpstream, int aheadCount, int behindCount) = await GetAheadBehindAsync();
+      (bool hasUpstream, int aheadCount, int behindCount) = await GetAheadBehindAsync().ConfigureAwait(false);
       if (hasUpstream)
       {
         _logger.LogInformation("Remote divergence: ahead={Ahead}, behind={Behind}", aheadCount, behindCount);
@@ -218,85 +266,98 @@ public class GitAutoSyncDirectoryWorker : IDisposable
 
       string commitMessage = string.Empty;
       bool createdCommit = false;
-      if (changedOutgoingFiles.Any())
+      if (changedOutgoingFiles.Count > 0)
       {
-        await ExecuteGitAsync("add --all");
+        await ExecuteGitAsync(["add", "--all"]).ConfigureAwait(false);
 
-        (CommandResult _, gitStatusOutput, _) = await ExecuteGitAsync("status --porcelain");
-        // Parse the output of the `status` command to get the list of changed files
+        (_, gitStatusOutput, _) = await ExecuteGitAsync(["status", "--porcelain"]).ConfigureAwait(false);
         changedOutgoingFiles = ParseStatusOutput(gitStatusOutput);
 
-        // Build the commit message
-        commitMessage = BuildCommitMessage(changedOutgoingFiles);
-        (CommandResult commitResult, _, _) = await ExecuteGitAsync($"commit -m \"{commitMessage}\"");
-        createdCommit = commitResult.ExitCode == 0;
+        if (changedOutgoingFiles.Count > 0)
+        {
+          commitMessage = BuildCommitMessage(changedOutgoingFiles);
+          (CommandResult commitResult, _, _) =
+            await ExecuteGitAsync(["commit", "-m", commitMessage]).ConfigureAwait(false);
+          createdCommit = commitResult.ExitCode == 0;
+        }
       }
 
       if (hasUpstream && behindCount > 0)
       {
         (CommandResult commandResult, string stdOut, string stdErr) pullResult =
-          await ExecuteGitAsync("pull --rebase --autostash --stat");
+          await ExecuteGitAsync(["pull", "--rebase", "--autostash", "--stat"]).ConfigureAwait(false);
         if (pullResult.commandResult.ExitCode != 0)
         {
           _logger.LogWarning("Pull with rebase failed");
-          Notification.NotifyAsync(
-              "GitAutoSync",
-              _repoName,
-              $"Pull/rebase failed (stdout: {pullResult.stdOut}, stderr: {pullResult.stdErr})",
-              _notificationOptions).ConfigureAwait(false)
-            .GetAwaiter().GetResult();
+          await NotifySafeAsync(
+            "GitAutoSync",
+            _repoName,
+            $"Pull/rebase failed (stdout: {pullResult.stdOut}, stderr: {pullResult.stdErr})").ConfigureAwait(false);
           return;
         }
-        else if (!string.IsNullOrWhiteSpace(pullResult.stdOut))
+
+        if (!string.IsNullOrWhiteSpace(pullResult.stdOut))
         {
-          Notification
-            .NotifyAsync(
-              "GitAutoSync",
-              "Synchronized (rebase) files from remote to local",
-              pullResult.stdOut,
-              _notificationOptions)
-            .ConfigureAwait(false).GetAwaiter().GetResult();
+          await NotifySafeAsync(
+            "GitAutoSync",
+            "Synchronized (rebase) files from remote to local",
+            pullResult.stdOut).ConfigureAwait(false);
         }
 
-        (hasUpstream, aheadCount, behindCount) = await GetAheadBehindAsync();
+        (hasUpstream, aheadCount, behindCount) = await GetAheadBehindAsync().ConfigureAwait(false);
       }
 
       bool shouldPush = createdCommit || (hasUpstream && aheadCount > 0);
       if (hasUpstream && shouldPush)
       {
-        (CommandResult commandResult, string stdOut, string stdErr)
-          pushResult = await ExecuteGitAsync("push --verbose");
+        (CommandResult commandResult, string stdOut, string stdErr) pushResult =
+          await ExecuteGitAsync(["push", "--verbose"]).ConfigureAwait(false);
         if (pushResult.commandResult.ExitCode != 0)
         {
           _logger.LogWarning("Push failed");
-          Notification.NotifyAsync(
-              "GitAutoSync",
-              _repoName,
-              $"Push failed (stdout: {pushResult.stdOut}, stderr: {pushResult.stdErr})",
-              _notificationOptions).ConfigureAwait(false)
-            .GetAwaiter().GetResult();
+          await NotifySafeAsync(
+            "GitAutoSync",
+            _repoName,
+            $"Push failed (stdout: {pushResult.stdOut}, stderr: {pushResult.stdErr})").ConfigureAwait(false);
         }
         else
         {
-          Notification.NotifyAsync(
-              "GitAutoSync",
-              _repoName,
-              $"Synchronized (push) files from local to remote {commitMessage}",
-              _notificationOptions).ConfigureAwait(false).GetAwaiter()
-            .GetResult();
+          await NotifySafeAsync(
+            "GitAutoSync",
+            _repoName,
+            $"Synchronized (push) files from local to remote {commitMessage}").ConfigureAwait(false);
         }
       }
     }
+    catch (OperationCanceledException) when (IsDisposed || _disposeCts.IsCancellationRequested)
+    {
+      _logger.LogDebug("Synchronization canceled because worker is shutting down");
+    }
+    catch (Exception ex)
+    {
+      _logger.LogError(ex, "Unexpected error during synchronization for {RepoName}", _repoName);
+    }
     finally
     {
-      _gitSemaphore.Release();
+      if (acquired)
+      {
+        try
+        {
+          _gitSemaphore.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+          // Worker was disposed concurrently
+        }
+      }
     }
   }
 
   private async Task<(bool hasUpstream, int aheadCount, int behindCount)> GetAheadBehindAsync()
   {
     (CommandResult commandResult, string stdOut, string stdErr) upstreamResult =
-      await ExecuteGitAsync("rev-parse --abbrev-ref --symbolic-full-name @{u}", false);
+      await ExecuteGitAsync(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], false)
+        .ConfigureAwait(false);
 
     if (upstreamResult.commandResult.ExitCode != 0)
     {
@@ -304,7 +365,8 @@ public class GitAutoSyncDirectoryWorker : IDisposable
     }
 
     (CommandResult commandResult, string stdOut, string stdErr) divergenceResult =
-      await ExecuteGitAsync("rev-list --left-right --count HEAD...@{u}", false);
+      await ExecuteGitAsync(["rev-list", "--left-right", "--count", "HEAD...@{u}"], false)
+        .ConfigureAwait(false);
 
     if (divergenceResult.commandResult.ExitCode != 0)
     {
@@ -320,7 +382,7 @@ public class GitAutoSyncDirectoryWorker : IDisposable
     return (true, aheadCount, behindCount);
   }
 
-  private static bool TryParseAheadBehind(string output, out int aheadCount, out int behindCount)
+  internal static bool TryParseAheadBehind(string output, out int aheadCount, out int behindCount)
   {
     aheadCount = 0;
     behindCount = 0;
@@ -330,7 +392,7 @@ public class GitAutoSyncDirectoryWorker : IDisposable
       return false;
     }
 
-    string[] parts = output.Trim().Split(new[] {' ', '\t'}, StringSplitOptions.RemoveEmptyEntries);
+    string[] parts = output.Trim().Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
     if (parts.Length < 2)
     {
       return false;
@@ -339,39 +401,44 @@ public class GitAutoSyncDirectoryWorker : IDisposable
     return int.TryParse(parts[0], out aheadCount) && int.TryParse(parts[1], out behindCount);
   }
 
-  private List<(string status, string filePath)> ParseStatusOutput(string statusOutput)
+  internal static List<(string status, string filePath)> ParseStatusOutput(string statusOutput)
   {
     if (string.IsNullOrWhiteSpace(statusOutput))
     {
       return new List<(string status, string filePath)>();
     }
 
-    string[] lines = statusOutput.Split(new[] {"\n", "\r\n"}, StringSplitOptions.RemoveEmptyEntries);
+    string[] lines = statusOutput.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries);
     List<(string status, string filePath)> changedFiles = new();
 
     foreach (string line in lines)
     {
-      string status = line.Substring(0, 2);
-      if (status == "!!")
+      if (line.Length < 4)
       {
-        continue; // Skip untracked files
+        continue;
       }
 
-      string filePath = line.Substring(3);
+      string status = line[..2];
+      if (status == "!!")
+      {
+        continue; // Skip ignored files
+      }
+
+      string filePath = line[3..];
       changedFiles.Add((status, filePath));
     }
 
     return changedFiles;
   }
 
-  private string BuildCommitMessage(List<(string status, string filePath)> changedFiles)
+  internal static string BuildCommitMessage(List<(string status, string filePath)> changedFiles)
   {
-    StringBuilder sb = new();
-    if (!changedFiles.Any())
+    if (changedFiles.Count == 0)
     {
       return "Auto commit";
     }
 
+    StringBuilder sb = new();
     bool first = true;
     foreach ((string status, string filePath) in changedFiles)
     {
@@ -384,33 +451,44 @@ public class GitAutoSyncDirectoryWorker : IDisposable
         sb.Append(", ");
       }
 
-      sb.Append($"{status.ToUpper().Trim()} {filePath.Trim().Replace("\"", "\\\"")}");
+      sb.Append($"{status.ToUpperInvariant().Trim()} {filePath.Trim()}");
     }
 
     return sb.ToString();
   }
 
-
   private void Enqueue(string? filePath, EventType eventType)
   {
-    _queueSemaphore.Wait();
-    (string? filePath, EventType eventType) item = (filePath, eventType);
-    if (!_queue.Contains(item))
+    lock (_queueLock)
     {
-      _queue.Enqueue(item);
-    }
+      if (IsDisposed)
+      {
+        return;
+      }
 
-    _queueSemaphore.Release();
+      (string? filePath, EventType eventType) item = (filePath, eventType);
+      if (!_queue.Contains(item))
+      {
+        _queue.Add(item);
+      }
+    }
   }
 
   private void WatcherOnError(object sender, ErrorEventArgs e)
   {
-    _logger.LogDebug("File watcher error: {Exception}", e.GetException());
+    if (IsDisposed)
+    {
+      return;
+    }
+
+    _logger.LogWarning(e.GetException(), "File watcher error; scheduling forced check");
+    Enqueue(null, EventType.ForcedCheck);
+    StartOrRestartAfterFileSystemWatcherTimer();
   }
 
   private void WatcherOnRenamed(object sender, RenamedEventArgs e)
   {
-    if (IsGitFile(e.FullPath))
+    if (IsDisposed || IsGitFile(e.FullPath))
     {
       return;
     }
@@ -420,10 +498,9 @@ public class GitAutoSyncDirectoryWorker : IDisposable
     StartOrRestartAfterFileSystemWatcherTimer();
   }
 
-
   private void WatcherOnDeleted(object sender, FileSystemEventArgs e)
   {
-    if (IsGitFile(e.FullPath))
+    if (IsDisposed || IsGitFile(e.FullPath))
     {
       return;
     }
@@ -435,7 +512,7 @@ public class GitAutoSyncDirectoryWorker : IDisposable
 
   private void WatcherOnCreated(object sender, FileSystemEventArgs e)
   {
-    if (IsGitFile(e.FullPath))
+    if (IsDisposed || IsGitFile(e.FullPath))
     {
       return;
     }
@@ -447,20 +524,19 @@ public class GitAutoSyncDirectoryWorker : IDisposable
 
   private void WatcherOnChanged(object sender, FileSystemEventArgs e)
   {
-    if (IsGitFile(e.FullPath))
+    if (IsDisposed || IsGitFile(e.FullPath))
     {
       return;
     }
 
     _logger.LogDebug("File change detected: {FullPath}", e.FullPath);
     Enqueue(e.FullPath, EventType.Changed);
-
     StartOrRestartAfterFileSystemWatcherTimer();
   }
 
   private bool IsGitFile(string path)
   {
-    return FileUtils.IsDescendantOfDirectory(_repoGitDir, FileUtils.GetFileOrDirectory(path));
+    return FileUtils.IsDescendantOfDirectory(_repoGitDir.FullName, path);
   }
 
   public void Dispose()
@@ -471,14 +547,34 @@ public class GitAutoSyncDirectoryWorker : IDisposable
 
   protected virtual void Dispose(bool disposing)
   {
-    if (!_disposed && disposing)
+    if (!disposing || Interlocked.Exchange(ref _disposed, 1) != 0)
     {
-      _watcher?.Dispose();
-      _afterFileSystemWatcherTimer?.Dispose();
-      _periodicTimer?.Dispose();
-      _queueSemaphore?.Dispose();
-      _gitSemaphore?.Dispose();
-      _disposed = true;
+      return;
     }
+
+    _watcher.EnableRaisingEvents = false;
+    _watcher.Dispose();
+
+    lock (_queueLock)
+    {
+      _afterFileSystemWatcherTimer.Stop();
+      _afterFileSystemWatcherTimer.Dispose();
+      _queue.Clear();
+    }
+
+    _periodicTimer.Stop();
+    _periodicTimer.Dispose();
+
+    try
+    {
+      _disposeCts.Cancel();
+    }
+    catch (ObjectDisposedException)
+    {
+      // Already disposed
+    }
+
+    _disposeCts.Dispose();
   }
 }
+

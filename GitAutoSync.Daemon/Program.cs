@@ -1,9 +1,15 @@
 using GitAutoSync.Daemon.Api;
+using GitAutoSync.Daemon.Services;
 using Serilog;
+
+string logDirectory = OperatingSystem.IsMacOS()
+  ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Library", "Logs", "GitAutoSync")
+  : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".git-auto-sync", "logs");
+Directory.CreateDirectory(logDirectory);
 
 Log.Logger = new LoggerConfiguration()
   .WriteTo.Console()
-  .WriteTo.File("logs/daemon-.log", rollingInterval: RollingInterval.Day)
+  .WriteTo.File(Path.Combine(logDirectory, "daemon-.log"), rollingInterval: RollingInterval.Day, retainedFileCountLimit: 14)
   .CreateLogger();
 
 try
@@ -17,30 +23,16 @@ try
   builder.Host.UseSerilog();
 
   // Register services
-  builder.Services.AddSingleton<GitAutoSync.Daemon.Services.RepositoryManager>();
-  builder.Services.AddSingleton<GitAutoSync.Daemon.Services.EventBus>();
+  builder.Services.AddSingleton(new RepositoryManagerOptions());
+  builder.Services.AddSingleton<RepositoryManager>();
+  builder.Services.AddSingleton<EventBus>();
   builder.Services.AddSingleton<WebSocketHandler>();
   builder.Services.AddSingleton<GitAutoSync.Core.IStartupManager, GitAutoSync.Core.StartupManager>();
-  builder.Services.AddSingleton<GitAutoSync.Daemon.Services.StartupService>();
+  builder.Services.AddSingleton<StartupService>();
 
   WebApplication app = builder.Build();
 
   app.UseWebSockets();
-
-  // Log raw request bodies for debugging
-  app.Use(async (context, next) =>
-  {
-    if (context.Request.Method == "POST" && context.Request.ContentType?.Contains("json") == true)
-    {
-      context.Request.EnableBuffering();
-      using StreamReader reader = new(context.Request.Body, leaveOpen: true);
-      string body = await reader.ReadToEndAsync();
-      context.Request.Body.Position = 0;
-      Log.Information("Raw POST {Path} Body: {Body}", context.Request.Path, body);
-    }
-
-    await next();
-  });
 
   app.Map(
     "/ws",
@@ -77,3 +69,4 @@ namespace GitAutoSync.Daemon
   {
   }
 }
+

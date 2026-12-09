@@ -3,34 +3,56 @@ using GitAutoSync.Core;
 using GitAutoSync.Core.Config;
 using GitAutoSync.Daemon.Models;
 using Microsoft.Extensions.Logging;
-using Serilog.Extensions.Logging;
 using Tomlet;
 
 namespace GitAutoSync.Daemon.Services;
 
+public sealed class RepositoryManagerOptions
+{
+  public string ConfigPath { get; init; } = RepositoryManager.DefaultConfigPath;
+  public bool AutoLoadOnStart { get; init; } = true;
+  public bool AutoSaveOnChange { get; init; } = true;
+}
+
 public class RepositoryManager : IDisposable
 {
   private readonly ConcurrentDictionary<string, RepositoryWorkerState> _workers = new();
+  private readonly SemaphoreSlim _mutationLock = new(1, 1);
   private readonly ILoggerFactory _loggerFactory;
   private readonly EventBus _eventBus;
+  private readonly RepositoryManagerOptions _options;
 
   public static readonly string DefaultConfigPath = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
     ".git-auto-sync",
     "config.toml");
 
-  public RepositoryManager(ILoggerFactory loggerFactory, EventBus eventBus)
+  public RepositoryManager(
+    ILoggerFactory loggerFactory,
+    EventBus eventBus,
+    RepositoryManagerOptions? options = null)
   {
     _loggerFactory = loggerFactory ?? throw new ArgumentNullException(nameof(loggerFactory));
     _eventBus = eventBus ?? throw new ArgumentNullException(nameof(eventBus));
-    AutoLoadConfig();
+    _options = options ?? new RepositoryManagerOptions();
+
+    if (_options.AutoLoadOnStart)
+    {
+      AutoLoadConfig();
+    }
   }
 
-  public async Task<RepositoryInfo> AddRepositoryAsync(string path, string? name = null)
+  public Task<RepositoryInfo> AddRepositoryAsync(string path, string? name = null, List<string>? hosts = null)
   {
-    string repoName = name ?? new DirectoryInfo(path).Name;
-    string id = Guid.NewGuid().ToString();
+    return AddRepositoryInternalAsync(path, name, hosts, autoSave: _options.AutoSaveOnChange);
+  }
 
+  private async Task<RepositoryInfo> AddRepositoryInternalAsync(
+    string path,
+    string? name,
+    List<string>? hosts,
+    bool autoSave)
+  {
     if (!Directory.Exists(path))
     {
       throw new DirectoryNotFoundException($"Repository path does not exist: {path}");
@@ -41,99 +63,136 @@ public class RepositoryManager : IDisposable
       throw new InvalidOperationException($"Path is not a git repository: {path}");
     }
 
-    // Normalize path and check for duplicates
-    path = Path.GetFullPath(path);
+    string normalizedPath = Path.GetFullPath(path);
+    string repoName = string.IsNullOrWhiteSpace(name) ? new DirectoryInfo(normalizedPath).Name : name;
+    string id = Guid.NewGuid().ToString();
 
-    if (_workers.Values.Any(s => s.Info.Path.Equals(path, StringComparison.OrdinalIgnoreCase)))
+    RepositoryInfo info;
+    await _mutationLock.WaitAsync().ConfigureAwait(false);
+    try
     {
-      throw new InvalidOperationException($"Repository already exists at path: {path}");
+      if (_workers.Values.Any(s => PathEquals(s.Info.Path, normalizedPath)))
+      {
+        throw new InvalidOperationException($"Repository already exists at path: {normalizedPath}");
+      }
+
+      info = new RepositoryInfo
+      {
+        Id = id,
+        Name = repoName,
+        Path = normalizedPath,
+        IsRunning = true,
+        Status = "Running",
+        LastActivity = DateTime.UtcNow,
+      };
+
+      GitAutoSyncDirectoryWorker worker = CreateWorker(info);
+      RepositoryWorkerState state = new(info, worker, hosts is not null ? new List<string>(hosts) : new List<string>());
+
+      if (!_workers.TryAdd(id, state))
+      {
+        worker.Dispose();
+        throw new InvalidOperationException($"Failed to add repository: {repoName}");
+      }
+    }
+    finally
+    {
+      _mutationLock.Release();
     }
 
-    RepositoryInfo info = new()
-    {
-      Id = id,
-      Name = repoName,
-      Path = path,
-      IsRunning = false,
-      Status = "Stopped",
-    };
-
-    GitAutoSyncDirectoryWorker worker = CreateWorker(repoName, path);
-    RepositoryWorkerState state = new(info, worker);
-
-    if (!_workers.TryAdd(id, state))
-    {
-      throw new InvalidOperationException($"Failed to add repository: {repoName}");
-    }
-
-    // Worker starts automatically, so mark as running
-    state.Info.IsRunning = true;
-    state.Info.Status = "Running";
-    state.Info.LastActivity = DateTime.UtcNow;
-
+    _eventBus.PublishRepositoryAdded(info);
     _eventBus.PublishStatusChange(id, true, "Running");
     _eventBus.PublishLog(repoName, "INFO", "Repository started");
 
-    Serilog.Log.Information("Repository added and started: {Name} ({Id}) at {Path}", repoName, id, path);
-    AutoSaveConfig();
+    Serilog.Log.Information("Repository added and started: {Name} ({Id}) at {Path}", repoName, id, normalizedPath);
+
+    if (autoSave)
+    {
+      await AutoSaveConfigAsync().ConfigureAwait(false);
+    }
+
     return info;
   }
 
   public async Task StartRepositoryAsync(string id)
   {
-    if (!_workers.TryGetValue(id, out RepositoryWorkerState? state))
+    RepositoryInfo info;
+    await _mutationLock.WaitAsync().ConfigureAwait(false);
+    try
     {
-      throw new KeyNotFoundException($"Repository not found: {id}");
-    }
+      if (!_workers.TryGetValue(id, out RepositoryWorkerState? state))
+      {
+        throw new KeyNotFoundException($"Repository not found: {id}");
+      }
 
-    if (state.Info.IsRunning)
+      if (state.Info.IsRunning)
+      {
+        Serilog.Log.Warning("Repository {Id} is already running", id);
+        return;
+      }
+
+      // Worker is disposed when a repository is stopped; recreate it before starting again.
+      state.Worker = CreateWorker(state.Info);
+      state.Info.IsRunning = true;
+      state.Info.Status = "Running";
+      state.Info.LastActivity = DateTime.UtcNow;
+      info = state.Info;
+    }
+    finally
     {
-      Serilog.Log.Warning("Repository {Id} is already running", id);
-      return;
+      _mutationLock.Release();
     }
-
-    // Worker is disposed when a repository is stopped; recreate it before starting again.
-    state.Worker = CreateWorker(state.Info.Name, state.Info.Path);
-
-    state.Info.IsRunning = true;
-    state.Info.Status = "Running";
-    state.Info.LastActivity = DateTime.UtcNow;
 
     _eventBus.PublishStatusChange(id, true, "Running");
-    _eventBus.PublishLog(state.Info.Name, "INFO", "Repository started");
+    _eventBus.PublishLog(info.Name, "INFO", "Repository started");
 
-    Serilog.Log.Information("Repository started: {Name} ({Id})", state.Info.Name, id);
+    Serilog.Log.Information("Repository started: {Name} ({Id})", info.Name, id);
   }
 
   public async Task StopRepositoryAsync(string id)
   {
-    if (!_workers.TryGetValue(id, out RepositoryWorkerState? state))
+    RepositoryInfo info;
+    await _mutationLock.WaitAsync().ConfigureAwait(false);
+    try
     {
-      throw new KeyNotFoundException($"Repository not found: {id}");
-    }
+      if (!_workers.TryGetValue(id, out RepositoryWorkerState? state))
+      {
+        throw new KeyNotFoundException($"Repository not found: {id}");
+      }
 
-    if (!state.Info.IsRunning)
+      if (!state.Info.IsRunning)
+      {
+        Serilog.Log.Warning("Repository {Id} is not running", id);
+        return;
+      }
+
+      state.Worker.Dispose();
+      state.Info.IsRunning = false;
+      state.Info.Status = "Stopped";
+      state.Info.LastActivity = DateTime.UtcNow;
+      info = state.Info;
+    }
+    finally
     {
-      Serilog.Log.Warning("Repository {Id} is not running", id);
-      return;
+      _mutationLock.Release();
     }
-
-    state.Worker.Dispose();
-    state.Info.IsRunning = false;
-    state.Info.Status = "Stopped";
-    state.Info.LastActivity = DateTime.UtcNow;
 
     _eventBus.PublishStatusChange(id, false, "Stopped");
-    _eventBus.PublishLog(state.Info.Name, "INFO", "Repository stopped");
+    _eventBus.PublishLog(info.Name, "INFO", "Repository stopped");
 
     Serilog.Log.Information("Repository stopped: {Id}", id);
   }
 
   public async Task StartAllAsync()
   {
-    foreach (RepositoryWorkerState state in _workers.Values.Where(s => !s.Info.IsRunning))
+    List<string> stoppedIds = _workers.Values
+      .Where(s => !s.Info.IsRunning)
+      .Select(s => s.Info.Id)
+      .ToList();
+
+    foreach (string id in stoppedIds)
     {
-      await StartRepositoryAsync(state.Info.Id);
+      await StartRepositoryAsync(id).ConfigureAwait(false);
     }
   }
 
@@ -146,26 +205,38 @@ public class RepositoryManager : IDisposable
 
     foreach (string id in runningIds)
     {
-      await StopRepositoryAsync(id);
+      await StopRepositoryAsync(id).ConfigureAwait(false);
     }
   }
 
   public async Task RemoveRepositoryAsync(string id)
   {
-    if (!_workers.TryRemove(id, out RepositoryWorkerState? state))
+    RepositoryWorkerState? state;
+    await _mutationLock.WaitAsync().ConfigureAwait(false);
+    try
     {
-      throw new KeyNotFoundException($"Repository not found: {id}");
-    }
+      if (!_workers.TryRemove(id, out state))
+      {
+        throw new KeyNotFoundException($"Repository not found: {id}");
+      }
 
-    if (state.Info.IsRunning)
-    {
       state.Worker.Dispose();
       state.Info.IsRunning = false;
       state.Info.Status = "Stopped";
     }
+    finally
+    {
+      _mutationLock.Release();
+    }
 
+    _eventBus.PublishRepositoryRemoved(id);
+    _eventBus.PublishLog(state.Info.Name, "INFO", "Repository removed");
     Serilog.Log.Information("Repository removed: {Id}", id);
-    AutoSaveConfig();
+
+    if (_options.AutoSaveOnChange)
+    {
+      await AutoSaveConfigAsync().ConfigureAwait(false);
+    }
   }
 
   public IEnumerable<RepositoryInfo> GetRepositories()
@@ -178,14 +249,19 @@ public class RepositoryManager : IDisposable
     return _workers.TryGetValue(id, out RepositoryWorkerState? state) ? state.Info : null;
   }
 
-  public async Task LoadConfigAsync(string configPath)
+  public Task LoadConfigAsync(string configPath)
+  {
+    return LoadConfigInternalAsync(configPath, autoSaveAfterLoad: _options.AutoSaveOnChange);
+  }
+
+  private async Task LoadConfigInternalAsync(string configPath, bool autoSaveAfterLoad)
   {
     if (!File.Exists(configPath))
     {
       throw new FileNotFoundException($"Config file not found: {configPath}");
     }
 
-    string configContent = await File.ReadAllTextAsync(configPath);
+    string configContent = await File.ReadAllTextAsync(configPath).ConfigureAwait(false);
     Config config = TomletMain.To<Config>(configContent);
 
     int loadedCount = 0;
@@ -200,16 +276,15 @@ public class RepositoryManager : IDisposable
         continue;
       }
 
-      // Filter by hostname
-      if (!MatchesHostname(repoConfig.Hosts))
+      if (!repoConfig.MatchesHost())
       {
         Serilog.Log.Information("Skipping repo {Name} - hostname filter does not match", repoConfig.Name);
         skippedCount++;
         continue;
       }
 
-      // Check if already exists
-      if (_workers.Values.Any(s => s.Info.Path.Equals(repoConfig.Path, StringComparison.OrdinalIgnoreCase)))
+      string normalizedPath = Path.GetFullPath(repoConfig.Path);
+      if (_workers.Values.Any(s => PathEquals(s.Info.Path, normalizedPath)))
       {
         Serilog.Log.Information("Skipping repo {Name} - already loaded", repoConfig.Name);
         skippedCount++;
@@ -218,7 +293,8 @@ public class RepositoryManager : IDisposable
 
       try
       {
-        await AddRepositoryAsync(repoConfig.Path, repoConfig.Name);
+        await AddRepositoryInternalAsync(normalizedPath, repoConfig.Name, repoConfig.Hosts, autoSave: false)
+          .ConfigureAwait(false);
         loadedCount++;
       }
       catch (Exception ex)
@@ -226,6 +302,11 @@ public class RepositoryManager : IDisposable
         Serilog.Log.Error(ex, "Failed to load repository {Name} from config", repoConfig.Name);
         skippedCount++;
       }
+    }
+
+    if (autoSaveAfterLoad && loadedCount > 0 && !PathEquals(configPath, _options.ConfigPath))
+    {
+      await AutoSaveConfigAsync().ConfigureAwait(false);
     }
 
     Serilog.Log.Information(
@@ -248,21 +329,21 @@ public class RepositoryManager : IDisposable
       {
         Name = s.Info.Name,
         Path = s.Info.Path,
-        Hosts = new List<string>(),
+        Hosts = new List<string>(s.Hosts),
       }).ToList(),
     };
 
     string toml = TomletMain.TomlStringFrom(config);
-    await File.WriteAllTextAsync(configPath, toml);
+    await File.WriteAllTextAsync(configPath, toml).ConfigureAwait(false);
 
     Serilog.Log.Information("Config saved to {ConfigPath} with {Count} repositories", configPath, config.Repos.Count);
   }
 
-  private void AutoSaveConfig()
+  private async Task AutoSaveConfigAsync()
   {
     try
     {
-      SaveConfigAsync(DefaultConfigPath).GetAwaiter().GetResult();
+      await SaveConfigAsync(_options.ConfigPath).ConfigureAwait(false);
     }
     catch (Exception ex)
     {
@@ -274,13 +355,13 @@ public class RepositoryManager : IDisposable
   {
     try
     {
-      if (!File.Exists(DefaultConfigPath))
+      if (!File.Exists(_options.ConfigPath))
       {
         return;
       }
 
-      Serilog.Log.Information("Auto-loading config from {Path}", DefaultConfigPath);
-      LoadConfigAsync(DefaultConfigPath).GetAwaiter().GetResult();
+      Serilog.Log.Information("Auto-loading config from {Path}", _options.ConfigPath);
+      LoadConfigInternalAsync(_options.ConfigPath, autoSaveAfterLoad: false).GetAwaiter().GetResult();
     }
     catch (Exception ex)
     {
@@ -288,60 +369,81 @@ public class RepositoryManager : IDisposable
     }
   }
 
-  private bool MatchesHostname(List<string> hosts)
+  private static bool PathEquals(string a, string b)
   {
-    if (!hosts.Any())
-    {
-      return true;
-    }
-
-    string machineName = Environment.MachineName;
-
-    // First try exact match
-    if (hosts.Contains(machineName))
-    {
-      return true;
-    }
-
-    // If no exact match and machine name contains a dot, try stripping the domain part
-    if (machineName.Contains('.'))
-    {
-      string shortName = machineName.Split('.')[0];
-      if (hosts.Contains(shortName))
-      {
-        return true;
-      }
-    }
-
-    return false;
+    StringComparison comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+      ? StringComparison.OrdinalIgnoreCase
+      : StringComparison.Ordinal;
+    return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), comparison);
   }
 
   public void Dispose()
   {
-    AutoSaveConfig();
     foreach (RepositoryWorkerState state in _workers.Values)
     {
       state.Worker.Dispose();
     }
 
     _workers.Clear();
+    _mutationLock.Dispose();
   }
 
-  private GitAutoSyncDirectoryWorker CreateWorker(string repoName, string path)
+  private GitAutoSyncDirectoryWorker CreateWorker(RepositoryInfo info)
   {
-    ILogger<GitAutoSyncDirectoryWorker> logger = _loggerFactory.CreateLogger<GitAutoSyncDirectoryWorker>();
-    return new GitAutoSyncDirectoryWorker(logger, repoName, path);
+    ILogger<GitAutoSyncDirectoryWorker> innerLogger = _loggerFactory.CreateLogger<GitAutoSyncDirectoryWorker>();
+    ILogger<GitAutoSyncDirectoryWorker> forwardingLogger =
+      new EventBusForwardingLogger<GitAutoSyncDirectoryWorker>(innerLogger, _eventBus, info);
+    return new GitAutoSyncDirectoryWorker(forwardingLogger, info.Name, info.Path);
   }
 
-  private class RepositoryWorkerState
+  private sealed class RepositoryWorkerState(
+    RepositoryInfo info,
+    GitAutoSyncDirectoryWorker worker,
+    List<string> hosts)
   {
-    public RepositoryInfo Info { get; }
-    public GitAutoSyncDirectoryWorker Worker { get; set; }
+    public RepositoryInfo Info { get; } = info;
+    public GitAutoSyncDirectoryWorker Worker { get; set; } = worker;
+    public List<string> Hosts { get; } = hosts;
+  }
 
-    public RepositoryWorkerState(RepositoryInfo info, GitAutoSyncDirectoryWorker worker)
+  private sealed class EventBusForwardingLogger<T>(
+    ILogger<T> inner,
+    EventBus eventBus,
+    RepositoryInfo repoInfo) : ILogger<T>
+  {
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => inner.BeginScope(state);
+
+    public bool IsEnabled(LogLevel logLevel) => inner.IsEnabled(logLevel);
+
+    public void Log<TState>(
+      LogLevel logLevel,
+      EventId eventId,
+      TState state,
+      Exception? exception,
+      Func<TState, Exception?, string> formatter)
     {
-      Info = info;
-      Worker = worker;
+      inner.Log(logLevel, eventId, state, exception, formatter);
+
+      if (logLevel < LogLevel.Information)
+      {
+        return;
+      }
+
+      string message = formatter(state, exception);
+      if (exception != null)
+      {
+        message = $"{message}: {exception.Message}";
+      }
+
+      string level = logLevel switch
+      {
+        LogLevel.Warning => "WARNING",
+        LogLevel.Error or LogLevel.Critical => "ERROR",
+        _ => "INFO",
+      };
+
+      repoInfo.LastActivity = DateTime.UtcNow;
+      eventBus.PublishLog(repoInfo.Name, level, message);
     }
   }
 }

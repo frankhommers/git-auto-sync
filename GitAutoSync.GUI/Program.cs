@@ -34,8 +34,15 @@ internal class Program
       return;
     }
 
-    // Ensure normal app activation on startup (dock/window visible on macOS).
-    MacOsActivationPolicy.SetRegular();
+    // Ensure normal app activation on startup unless launched minimized (dock/window visible on macOS).
+    if (!Array.Exists(args, arg => string.Equals(arg, "--minimized", StringComparison.OrdinalIgnoreCase)))
+    {
+      MacOsActivationPolicy.SetRegular();
+    }
+    else
+    {
+      MacOsActivationPolicy.SetAccessory();
+    }
 
     BuildAvaloniaApp()
       .StartWithClassicDesktopLifetime(args);

@@ -1,20 +1,14 @@
-using GitAutoSync.GUI.Models;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using GitAutoSync.GUI.Models;
 using Serilog;
 
 namespace GitAutoSync.GUI.Services;
 
-// Shared options instance for AOT-safe serialization
-internal static class JsonDefaults
-{
-  public static readonly JsonSerializerOptions Options = new(AppJsonContext.Default.Options);
-}
-
-public class DaemonClient
+public class DaemonClient : IDisposable
 {
   private readonly HttpClient _httpClient;
   private const string BaseUrl = "http://127.0.0.1:52847";
@@ -29,13 +23,14 @@ public class DaemonClient
     };
   }
 
-  public async Task<bool> IsHealthyAsync()
+  public async Task<bool> IsHealthyAsync(bool retry = true)
   {
     try
     {
-      HttpResponseMessage response = await SendWithRetryAsync(
+      using HttpResponseMessage response = await SendWithRetryAsync(
         () => new HttpRequestMessage(HttpMethod.Get, "/health"),
-        "health check");
+        "health check",
+        maxAttempts: retry ? MaxRetryAttempts : 1);
       return response.IsSuccessStatusCode;
     }
     catch
@@ -46,7 +41,7 @@ public class DaemonClient
 
   public async Task<List<RepositoryDto>> GetRepositoriesAsync()
   {
-    HttpResponseMessage response = await SendWithRetryAsync(
+    using HttpResponseMessage response = await SendWithRetryAsync(
       () => new HttpRequestMessage(HttpMethod.Get, "/api/repositories"),
       "get repositories");
     await EnsureSuccessOrThrowAsync(response);
@@ -58,15 +53,16 @@ public class DaemonClient
   {
     AddRepositoryRequest request = new(name, path);
     string json = JsonSerializer.Serialize(request, AppJsonContext.Default.AddRepositoryRequest);
-    Log.Information("POST /api/repositories Body: {Json}", json);
+    Log.Debug("POST /api/repositories Body: {Json}", json);
 
-    HttpResponseMessage response = await SendWithRetryAsync(
+    using HttpResponseMessage response = await SendWithRetryAsync(
       () => new HttpRequestMessage(HttpMethod.Post, "/api/repositories")
       {
         Content = new StringContent(json, Encoding.UTF8, "application/json"),
       },
-      "add repository");
-    Log.Information("POST /api/repositories Response: {StatusCode}", (int) response.StatusCode);
+      "add repository",
+      maxAttempts: 1);
+    Log.Debug("POST /api/repositories Response: {StatusCode}", (int) response.StatusCode);
 
     await EnsureSuccessOrThrowAsync(response);
     return await response.Content.ReadFromJsonAsync(AppJsonContext.Default.RepositoryDto);
@@ -74,31 +70,31 @@ public class DaemonClient
 
   public async Task RemoveRepositoryAsync(string id)
   {
-    HttpResponseMessage response = await SendWithRetryAsync(
-      () => new HttpRequestMessage(HttpMethod.Delete, $"/api/repositories/{id}"),
+    using HttpResponseMessage response = await SendWithRetryAsync(
+      () => new HttpRequestMessage(HttpMethod.Delete, $"/api/repositories/{Uri.EscapeDataString(id)}"),
       "remove repository");
     await EnsureSuccessOrThrowAsync(response);
   }
 
   public async Task StartRepositoryAsync(string id)
   {
-    HttpResponseMessage response = await SendWithRetryAsync(
-      () => new HttpRequestMessage(HttpMethod.Post, $"/api/repositories/{id}/start"),
+    using HttpResponseMessage response = await SendWithRetryAsync(
+      () => new HttpRequestMessage(HttpMethod.Post, $"/api/repositories/{Uri.EscapeDataString(id)}/start"),
       "start repository");
     await EnsureSuccessOrThrowAsync(response);
   }
 
   public async Task StopRepositoryAsync(string id)
   {
-    HttpResponseMessage response = await SendWithRetryAsync(
-      () => new HttpRequestMessage(HttpMethod.Post, $"/api/repositories/{id}/stop"),
+    using HttpResponseMessage response = await SendWithRetryAsync(
+      () => new HttpRequestMessage(HttpMethod.Post, $"/api/repositories/{Uri.EscapeDataString(id)}/stop"),
       "stop repository");
     await EnsureSuccessOrThrowAsync(response);
   }
 
   public async Task StartAllAsync()
   {
-    HttpResponseMessage response = await SendWithRetryAsync(
+    using HttpResponseMessage response = await SendWithRetryAsync(
       () => new HttpRequestMessage(HttpMethod.Post, "/api/repositories/start-all"),
       "start all repositories");
     await EnsureSuccessOrThrowAsync(response);
@@ -106,7 +102,7 @@ public class DaemonClient
 
   public async Task StopAllAsync()
   {
-    HttpResponseMessage response = await SendWithRetryAsync(
+    using HttpResponseMessage response = await SendWithRetryAsync(
       () => new HttpRequestMessage(HttpMethod.Post, "/api/repositories/stop-all"),
       "stop all repositories");
     await EnsureSuccessOrThrowAsync(response);
@@ -116,12 +112,13 @@ public class DaemonClient
   {
     LoadConfigRequest request = new(configPath);
     string json = JsonSerializer.Serialize(request, AppJsonContext.Default.LoadConfigRequest);
-    HttpResponseMessage response = await SendWithRetryAsync(
+    using HttpResponseMessage response = await SendWithRetryAsync(
       () => new HttpRequestMessage(HttpMethod.Post, "/api/config/load")
       {
         Content = new StringContent(json, Encoding.UTF8, "application/json"),
       },
-      "load config");
+      "load config",
+      maxAttempts: 1);
     await EnsureSuccessOrThrowAsync(response);
   }
 
@@ -129,7 +126,7 @@ public class DaemonClient
   {
     SaveConfigRequest request = new(configPath);
     string json = JsonSerializer.Serialize(request, AppJsonContext.Default.SaveConfigRequest);
-    HttpResponseMessage response = await SendWithRetryAsync(
+    using HttpResponseMessage response = await SendWithRetryAsync(
       () => new HttpRequestMessage(HttpMethod.Post, "/api/config/save")
       {
         Content = new StringContent(json, Encoding.UTF8, "application/json"),
@@ -138,22 +135,21 @@ public class DaemonClient
     await EnsureSuccessOrThrowAsync(response);
   }
 
-  private async Task<HttpResponseMessage> SendWithRetryAsync(Func<HttpRequestMessage> requestFactory, string operation)
+  private async Task<HttpResponseMessage> SendWithRetryAsync(
+    Func<HttpRequestMessage> requestFactory,
+    string operation,
+    int maxAttempts = MaxRetryAttempts)
   {
-    HttpResponseMessage? lastResponse = null;
     Exception? lastException = null;
 
-    for (int attempt = 1; attempt <= MaxRetryAttempts; attempt++)
+    for (int attempt = 1; attempt <= maxAttempts; attempt++)
     {
-      lastResponse?.Dispose();
-      lastResponse = null;
-
       try
       {
         using HttpRequestMessage request = requestFactory();
         HttpResponseMessage response = await _httpClient.SendAsync(request);
 
-        if (!ShouldRetry(response.StatusCode) || attempt == MaxRetryAttempts)
+        if (!ShouldRetry(response.StatusCode) || attempt == maxAttempts)
         {
           return response;
         }
@@ -163,16 +159,16 @@ public class DaemonClient
           "Daemon {Operation} attempt {Attempt}/{MaxAttempts} returned {StatusCode}, retrying in {DelayMs}ms",
           operation,
           attempt,
-          MaxRetryAttempts,
+          maxAttempts,
           (int) response.StatusCode,
           (int) delay.TotalMilliseconds);
         response.Dispose();
         await Task.Delay(delay);
       }
-      catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException)
+      catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
       {
         lastException = ex;
-        if (attempt == MaxRetryAttempts)
+        if (attempt == maxAttempts)
         {
           break;
         }
@@ -183,18 +179,13 @@ public class DaemonClient
           "Daemon {Operation} attempt {Attempt}/{MaxAttempts} failed, retrying in {DelayMs}ms",
           operation,
           attempt,
-          MaxRetryAttempts,
+          maxAttempts,
           (int) delay.TotalMilliseconds);
         await Task.Delay(delay);
       }
     }
 
-    if (lastException != null)
-    {
-      throw new HttpRequestException($"Failed to {operation} after {MaxRetryAttempts} attempts", lastException);
-    }
-
-    return lastResponse ?? throw new HttpRequestException($"Failed to {operation}: no response received");
+    throw new HttpRequestException($"Failed to {operation} after {maxAttempts} attempts", lastException);
   }
 
   private static bool ShouldRetry(HttpStatusCode statusCode)
@@ -218,6 +209,11 @@ public class DaemonClient
 
     string errorBody = await response.Content.ReadAsStringAsync();
     throw new HttpRequestException($"Daemon returned {(int) response.StatusCode}: {errorBody}");
+  }
+
+  public void Dispose()
+  {
+    _httpClient.Dispose();
   }
 }
 

@@ -1,25 +1,27 @@
-using GitAutoSync.Daemon.Models;
-using GitAutoSync.Daemon.Services;
 using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using GitAutoSync.Daemon.Models;
+using GitAutoSync.Daemon.Services;
 
 namespace GitAutoSync.Daemon.Api;
 
-public class WebSocketHandler
+public class WebSocketHandler : IDisposable
 {
-  private static readonly ConcurrentBag<WebSocket> _sockets = new();
-  private readonly EventBus _eventBus;
+  private static readonly JsonSerializerOptions JsonOptions = new()
+  {
+    PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+  };
+
+  private readonly ConcurrentDictionary<Guid, ClientConnection> _sockets = new();
+  private readonly IDisposable _subscription;
   private readonly ILogger<WebSocketHandler> _logger;
 
   public WebSocketHandler(EventBus eventBus, ILogger<WebSocketHandler> logger)
   {
-    _eventBus = eventBus;
     _logger = logger;
-
-    // Subscribe to event bus
-    _eventBus.Subscribe(BroadcastEventAsync);
+    _subscription = eventBus.Subscribe(BroadcastEventAsync);
   }
 
   public async Task HandleWebSocketAsync(HttpContext context)
@@ -31,72 +33,167 @@ public class WebSocketHandler
     }
 
     WebSocket socket = await context.WebSockets.AcceptWebSocketAsync();
-    _sockets.Add(socket);
-    _logger.LogInformation("WebSocket client connected. Total clients: {Count}", _sockets.Count);
+    Guid clientId = Guid.NewGuid();
+    ClientConnection connection = new(socket);
+    _sockets[clientId] = connection;
+    _logger.LogInformation("WebSocket client connected ({ClientId}). Total clients: {Count}", clientId, _sockets.Count);
 
     try
     {
-      // Keep connection alive and handle incoming messages
       byte[] buffer = new byte[1024 * 4];
-      while (socket.State == WebSocketState.Open)
+      CancellationToken cancellationToken = context.RequestAborted;
+      while (socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
       {
         WebSocketReceiveResult result = await socket.ReceiveAsync(
           new ArraySegment<byte>(buffer),
-          CancellationToken.None);
+          cancellationToken);
 
         if (result.MessageType == WebSocketMessageType.Close)
         {
-          await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closing", CancellationToken.None);
+          await connection.CloseSafelyAsync(WebSocketCloseStatus.NormalClosure, "Closing");
+          break;
         }
       }
     }
+    catch (OperationCanceledException)
+    {
+      // Client or host shutting down
+    }
+    catch (WebSocketException ex)
+    {
+      _logger.LogDebug(ex, "WebSocket client {ClientId} disconnected abruptly", clientId);
+    }
     catch (Exception ex)
     {
-      _logger.LogError(ex, "WebSocket error");
+      _logger.LogError(ex, "WebSocket error for client {ClientId}", clientId);
     }
     finally
     {
-      if (socket.State == WebSocketState.Open)
+      if (_sockets.TryRemove(clientId, out ClientConnection? removed))
       {
-        await socket.CloseAsync(WebSocketCloseStatus.InternalServerError, "Error", CancellationToken.None);
+        await removed.CloseSafelyAsync(WebSocketCloseStatus.NormalClosure, "Disconnected");
+        removed.Dispose();
       }
 
-      _logger.LogInformation("WebSocket client disconnected");
+      _logger.LogInformation(
+        "WebSocket client disconnected ({ClientId}). Total clients: {Count}",
+        clientId,
+        _sockets.Count);
     }
   }
 
   private async Task BroadcastEventAsync(DaemonEvent ev)
   {
-    string json = JsonSerializer.Serialize(ev);
+    if (_sockets.IsEmpty)
+    {
+      return;
+    }
+
+    string json = JsonSerializer.Serialize(ev, JsonOptions);
     byte[] bytes = Encoding.UTF8.GetBytes(json);
     ArraySegment<byte> buffer = new(bytes);
 
-    List<WebSocket> deadSockets = new();
-
-    foreach (WebSocket socket in _sockets)
+    foreach (KeyValuePair<Guid, ClientConnection> entry in _sockets)
     {
-      if (socket.State != WebSocketState.Open)
+      bool sent = await entry.Value.SendAsync(buffer).ConfigureAwait(false);
+      if (!sent && _sockets.TryRemove(entry.Key, out ClientConnection? dead))
       {
-        deadSockets.Add(socket);
-        continue;
+        dead.Dispose();
+      }
+    }
+  }
+
+  public void Dispose()
+  {
+    _subscription.Dispose();
+    foreach (KeyValuePair<Guid, ClientConnection> entry in _sockets)
+    {
+      if (_sockets.TryRemove(entry.Key, out ClientConnection? conn))
+      {
+        conn.Dispose();
+      }
+    }
+  }
+
+  private sealed class ClientConnection(WebSocket socket) : IDisposable
+  {
+    private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private int _disposed;
+
+    public async Task<bool> SendAsync(ArraySegment<byte> buffer)
+    {
+      if (Volatile.Read(ref _disposed) != 0 || socket.State != WebSocketState.Open)
+      {
+        return false;
+      }
+
+      bool acquired = false;
+      try
+      {
+        await _sendLock.WaitAsync().ConfigureAwait(false);
+        acquired = true;
+
+        if (Volatile.Read(ref _disposed) != 0 || socket.State != WebSocketState.Open)
+        {
+          return false;
+        }
+
+        await socket.SendAsync(buffer, WebSocketMessageType.Text, true, CancellationToken.None)
+          .ConfigureAwait(false);
+        return true;
+      }
+      catch
+      {
+        return false;
+      }
+      finally
+      {
+        if (acquired)
+        {
+          try
+          {
+            _sendLock.Release();
+          }
+          catch (ObjectDisposedException)
+          {
+            // Disposed concurrently
+          }
+        }
+      }
+    }
+
+    public async Task CloseSafelyAsync(WebSocketCloseStatus status, string description)
+    {
+      if (socket.State is not (WebSocketState.Open or WebSocketState.CloseReceived))
+      {
+        return;
       }
 
       try
       {
-        await socket.SendAsync(buffer, WebSocketMessageType.Text, true, CancellationToken.None);
+        await socket.CloseAsync(status, description, CancellationToken.None).ConfigureAwait(false);
       }
-      catch (Exception ex)
+      catch
       {
-        _logger.LogError(ex, "Failed to send to WebSocket client");
-        deadSockets.Add(socket);
+        // Best effort close
       }
     }
 
-    // Clean up dead sockets
-    foreach (WebSocket dead in deadSockets)
+    public void Dispose()
     {
-      // Note: ConcurrentBag doesn't support removal, but that's OK
-      // Sockets will be skipped when state != Open
+      if (Interlocked.Exchange(ref _disposed, 1) != 0)
+      {
+        return;
+      }
+
+      try
+      {
+        socket.Dispose();
+      }
+      catch
+      {
+        // Ignore dispose errors
+      }
     }
   }
 }

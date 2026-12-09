@@ -21,12 +21,26 @@ public partial class MainWindow : Window
   private NativeMenuItem? _themeFollowSystem;
   private NativeMenuItem? _themeDark;
   private NativeMenuItem? _themeLight;
+  private MainWindowViewModel? _subscribedViewModel;
+  private bool _startMinimizedPending;
 
-  public MainWindow()
+  public MainWindow() : this(false)
+  {
+  }
+
+  public MainWindow(bool startMinimized)
   {
     InitializeComponent();
-    ShowInTaskbar = true;
-    MacOsActivationPolicy.SetRegular();
+    _startMinimizedPending = startMinimized;
+    ShowInTaskbar = !startMinimized;
+    if (startMinimized)
+    {
+      MacOsActivationPolicy.SetAccessory();
+    }
+    else
+    {
+      MacOsActivationPolicy.SetRegular();
+    }
 
     // Set window icon programmatically
     try
@@ -67,6 +81,14 @@ public partial class MainWindow : Window
   {
     // Notify the ViewModel that the UI is fully loaded and ready
     EnsureUIInitialized();
+
+    if (_startMinimizedPending)
+    {
+      _startMinimizedPending = false;
+      ShowInTaskbar = false;
+      Hide();
+      MacOsActivationPolicy.SetAccessory();
+    }
   }
 
   private void OnWindowActivated(object? sender, EventArgs e)
@@ -88,10 +110,9 @@ public partial class MainWindow : Window
       return;
     }
 
-    _uiInitialized = true;
-
     if (DataContext is MainWindowViewModel viewModel)
     {
+      _uiInitialized = true;
       System.Diagnostics.Debug.WriteLine("UI initialization triggered - notifying ViewModel");
       viewModel.OnUIReady();
     }
@@ -99,16 +120,11 @@ public partial class MainWindow : Window
     {
       System.Diagnostics.Debug.WriteLine("UI initialization triggered but DataContext is not MainWindowViewModel");
       // If DataContext isn't set yet, wait a bit and try again
-      Timer retryTimer = new(500);
-      retryTimer.Elapsed += (sender, e) =>
+      Timer retryTimer = new(500) { AutoReset = false };
+      retryTimer.Elapsed += (_, _) =>
       {
-        retryTimer.Stop();
         retryTimer.Dispose();
-        if (!_uiInitialized) // Reset flag to allow retry
-        {
-          _uiInitialized = false;
-          Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => EnsureUIInitialized());
-        }
+        Avalonia.Threading.Dispatcher.UIThread.Post(EnsureUIInitialized);
       };
       retryTimer.Start();
     }
@@ -357,8 +373,15 @@ public partial class MainWindow : Window
 
   private void OnDataContextChanged(object? sender, EventArgs e)
   {
+    if (_subscribedViewModel != null)
+    {
+      _subscribedViewModel.PropertyChanged -= OnViewModelPropertyChanged;
+      _subscribedViewModel = null;
+    }
+
     if (DataContext is MainWindowViewModel vm)
     {
+      _subscribedViewModel = vm;
       // Subscribe to property changes
       vm.PropertyChanged += OnViewModelPropertyChanged;
 

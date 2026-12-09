@@ -16,7 +16,7 @@ public class DaemonLifecycle : IDisposable
 
   public async Task<bool> EnsureDaemonRunningAsync()
   {
-    if (await _client.IsHealthyAsync())
+    if (await _client.IsHealthyAsync(retry: false))
     {
       Log.Information("Daemon already running");
       return true;
@@ -77,7 +77,7 @@ public class DaemonLifecycle : IDisposable
           return false;
         }
 
-        if (await _client.IsHealthyAsync())
+        if (await _client.IsHealthyAsync(retry: false))
         {
           Log.Information("Daemon is healthy and ready");
           return true;
@@ -141,11 +141,26 @@ public class DaemonLifecycle : IDisposable
 
   public void StopDaemon()
   {
-    if (_daemonProcess != null && !_daemonProcess.HasExited)
+    Process? process = Interlocked.Exchange(ref _daemonProcess, null);
+    if (process is null)
     {
-      _daemonProcess.Kill(true);
-      _daemonProcess.Dispose();
-      _daemonProcess = null;
+      return;
+    }
+
+    try
+    {
+      if (!process.HasExited)
+      {
+        process.Kill(true);
+      }
+    }
+    catch
+    {
+      // Process may have already exited
+    }
+    finally
+    {
+      process.Dispose();
     }
   }
 

@@ -46,7 +46,7 @@ public static class RepositoriesEndpoints
           body = await reader.ReadToEndAsync();
         }
 
-        Log.Information("POST /api/repositories raw body: {Body}", body);
+        Log.Debug("POST /api/repositories raw body: {Body}", body);
 
         AddRepositoryRequest? request;
         try
@@ -65,7 +65,7 @@ public static class RepositoriesEndpoints
           return Results.BadRequest("Invalid request body");
         }
 
-        Log.Information("Deserialized: Name={Name}, Path={Path}", request.Name, request.Path);
+        Log.Debug("Deserialized: Name={Name}, Path={Path}", request.Name, request.Path);
 
         if (string.IsNullOrWhiteSpace(request.Name) || string.IsNullOrWhiteSpace(request.Path))
         {

@@ -1,6 +1,7 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security;
 using System.Text;
 using Microsoft.Extensions.Logging;
 
@@ -127,10 +128,11 @@ public class StartupManager : IStartupManager
   }
 
   // Windows implementation
-  private async Task<bool> IsEnabledWindowsAsync()
+  private Task<bool> IsEnabledWindowsAsync()
   {
-    string shortcutPath = GetWindowsShortcutPath();
-    return await Task.FromResult(File.Exists(shortcutPath));
+    string batchPath = GetWindowsStartupBatchPath();
+    string legacyShortcutPath = GetWindowsLegacyShortcutPath();
+    return Task.FromResult(File.Exists(batchPath) || File.Exists(legacyShortcutPath));
   }
 
   private async Task<bool> EnableWindowsAsync(string configFilePath)
@@ -138,12 +140,14 @@ public class StartupManager : IStartupManager
     try
     {
       string executablePath = GetExecutablePath();
-      string shortcutPath = GetWindowsShortcutPath();
+      string batchPath = GetWindowsStartupBatchPath();
+      string? startupFolder = Path.GetDirectoryName(batchPath);
+      if (!string.IsNullOrWhiteSpace(startupFolder))
+      {
+        Directory.CreateDirectory(startupFolder);
+      }
 
-      // For Windows, we'll create a batch file that starts the GUI
-      string batchContent =
-        $"@echo off\nstart \"GitAutoSync\" \"{executablePath}\" --config-file \"{configFilePath}\" --minimized --auto-start";
-      string batchPath = Path.ChangeExtension(shortcutPath, ".bat");
+      string batchContent = CreateWindowsBatchContent(executablePath, configFilePath);
 
       await File.WriteAllTextAsync(batchPath, batchContent);
       _logger.LogInformation("Created Windows startup batch file at: {Path}", batchPath);
@@ -157,39 +161,55 @@ public class StartupManager : IStartupManager
     }
   }
 
-  private async Task<bool> DisableWindowsAsync()
+  private Task<bool> DisableWindowsAsync()
   {
     try
     {
-      string shortcutPath = GetWindowsShortcutPath();
-      string batchPath = Path.ChangeExtension(shortcutPath, ".bat");
-
+      string batchPath = GetWindowsStartupBatchPath();
       if (File.Exists(batchPath))
       {
         File.Delete(batchPath);
         _logger.LogInformation("Removed Windows startup batch file");
       }
 
-      return await Task.FromResult(true);
+      string legacyShortcutPath = GetWindowsLegacyShortcutPath();
+      if (File.Exists(legacyShortcutPath))
+      {
+        File.Delete(legacyShortcutPath);
+        _logger.LogInformation("Removed legacy Windows startup shortcut");
+      }
+
+      return Task.FromResult(true);
     }
     catch (Exception ex)
     {
       _logger.LogError(ex, "Failed to disable Windows startup");
-      return false;
+      return Task.FromResult(false);
     }
   }
 
-  private string GetWindowsShortcutPath()
+  internal static string GetWindowsStartupBatchPath(string? startupFolder = null)
   {
-    string startupFolder = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
-    return Path.Combine(startupFolder, "GitAutoSync.lnk");
+    string folder = startupFolder ?? Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+    return Path.Combine(folder, "GitAutoSync.bat");
+  }
+
+  internal static string GetWindowsLegacyShortcutPath(string? startupFolder = null)
+  {
+    string folder = startupFolder ?? Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+    return Path.Combine(folder, "GitAutoSync.lnk");
+  }
+
+  internal static string CreateWindowsBatchContent(string executablePath, string configFilePath)
+  {
+    return $"@echo off\r\nstart \"GitAutoSync\" \"{executablePath}\" --config-file \"{configFilePath}\" --minimized --auto-start\r\n";
   }
 
   // macOS implementation
-  private async Task<bool> IsEnabledMacOSAsync()
+  private Task<bool> IsEnabledMacOSAsync()
   {
     string plistPath = GetMacOSPlistPath();
-    return await Task.FromResult(File.Exists(plistPath));
+    return Task.FromResult(File.Exists(plistPath));
   }
 
   private async Task<bool> EnableMacOSAsync(string configFilePath)
@@ -213,17 +233,15 @@ public class StartupManager : IStartupManager
       _logger.LogInformation("Created macOS launch agent at: {Path}", plistPath);
 
       // Load the launch agent
-      (int exitCode, string stdout, string stderr) result = await RunProcessAsync("launchctl", $"load \"{plistPath}\"");
-      if (result.exitCode == 0)
+      (int exitCode, string _, string stderr) = await RunProcessAsync("launchctl", "load", plistPath);
+      if (exitCode == 0)
       {
         _logger.LogInformation("Launch agent loaded successfully");
         return true;
       }
-      else
-      {
-        _logger.LogWarning("Launch agent load warning: {Error}", result.stderr);
-        return true; // Still consider it successful as the file was created
-      }
+
+      _logger.LogWarning("Launch agent load warning: {Error}", stderr);
+      return true; // Still consider it successful as the file was created
     }
     catch (Exception ex)
     {
@@ -241,7 +259,7 @@ public class StartupManager : IStartupManager
       if (File.Exists(plistPath))
       {
         // Unload the launch agent
-        await RunProcessAsync("launchctl", $"unload \"{plistPath}\"");
+        await RunProcessAsync("launchctl", "unload", plistPath);
 
         // Delete the plist file
         File.Delete(plistPath);
@@ -257,7 +275,7 @@ public class StartupManager : IStartupManager
     }
   }
 
-  private string GetMacOSPlistPath()
+  private static string GetMacOSPlistPath()
   {
     return Path.Combine(
       Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
@@ -266,7 +284,7 @@ public class StartupManager : IStartupManager
       "tools.franks.git-auto-sync-gui.plist");
   }
 
-  private string GetMacOSLogFolder()
+  private static string GetMacOSLogFolder()
   {
     return Path.Combine(
       Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
@@ -275,8 +293,13 @@ public class StartupManager : IStartupManager
       "GitAutoSync");
   }
 
-  private string CreateMacOSPlistContent(string executablePath, string configFile, string stdOutPath, string stdErrPath)
+  internal static string CreateMacOSPlistContent(string executablePath, string configFile, string stdOutPath, string stdErrPath)
   {
+    string escapedExe = SecurityElement.Escape(executablePath) ?? executablePath;
+    string escapedConfig = SecurityElement.Escape(configFile) ?? configFile;
+    string escapedStdOut = SecurityElement.Escape(stdOutPath) ?? stdOutPath;
+    string escapedStdErr = SecurityElement.Escape(stdErrPath) ?? stdErrPath;
+
     return $"""
             <?xml version="1.0" encoding="UTF-8"?>
             <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -286,28 +309,28 @@ public class StartupManager : IStartupManager
                     <string>tools.franks.git-auto-sync-gui</string>
                     <key>ProgramArguments</key>
                     <array>
-                        <string>{executablePath}</string>
+                        <string>{escapedExe}</string>
                         <string>--config-file</string>
-                        <string>{configFile}</string>
+                        <string>{escapedConfig}</string>
                         <string>--minimized</string>
                         <string>--auto-start</string>
                     </array>
                     <key>RunAtLoad</key>
                     <true/>
                     <key>StandardOutPath</key>
-                    <string>{stdOutPath}</string>
+                    <string>{escapedStdOut}</string>
                     <key>StandardErrorPath</key>
-                    <string>{stdErrPath}</string>
+                    <string>{escapedStdErr}</string>
                 </dict>
             </plist>
             """;
   }
 
   // Linux implementation
-  private async Task<bool> IsEnabledLinuxAsync()
+  private Task<bool> IsEnabledLinuxAsync()
   {
     string desktopFilePath = GetLinuxDesktopFilePath();
-    return await Task.FromResult(File.Exists(desktopFilePath));
+    return Task.FromResult(File.Exists(desktopFilePath));
   }
 
   private async Task<bool> EnableLinuxAsync(string configFilePath)
@@ -323,7 +346,7 @@ public class StartupManager : IStartupManager
       await File.WriteAllTextAsync(desktopFilePath, desktopContent);
 
       // Make the file executable
-      await RunProcessAsync("chmod", $"+x \"{desktopFilePath}\"");
+      await RunProcessAsync("chmod", "+x", desktopFilePath);
 
       _logger.LogInformation("Created Linux autostart desktop file at: {Path}", desktopFilePath);
       return true;
@@ -335,7 +358,7 @@ public class StartupManager : IStartupManager
     }
   }
 
-  private async Task<bool> DisableLinuxAsync()
+  private Task<bool> DisableLinuxAsync()
   {
     try
     {
@@ -347,30 +370,30 @@ public class StartupManager : IStartupManager
         _logger.LogInformation("Removed Linux autostart desktop file");
       }
 
-      return await Task.FromResult(true);
+      return Task.FromResult(true);
     }
     catch (Exception ex)
     {
       _logger.LogError(ex, "Failed to disable Linux startup");
-      return false;
+      return Task.FromResult(false);
     }
   }
 
-  private string GetLinuxDesktopFilePath()
+  private static string GetLinuxDesktopFilePath()
   {
     string configHome = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME") ??
                         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config");
     return Path.Combine(configHome, "autostart", "git-auto-sync.desktop");
   }
 
-  private string CreateLinuxDesktopFileContent(string executablePath, string configFile)
+  internal static string CreateLinuxDesktopFileContent(string executablePath, string configFile)
   {
     return $"""
             [Desktop Entry]
             Type=Application
             Name=Git Auto Sync
             Comment=Automatically sync your git repositories
-            Exec={executablePath} --config-file "{configFile}" --minimized --auto-start
+            Exec="{executablePath}" --config-file "{configFile}" --minimized --auto-start
             Icon=git
             Hidden=false
             NoDisplay=false
@@ -379,32 +402,49 @@ public class StartupManager : IStartupManager
   }
 
   // Helper methods
-  private string GetExecutablePath()
+  private static string GetExecutablePath()
   {
-    // Get the entry assembly (the main application) instead of the executing assembly (this library)
-    Assembly? entryAssembly = Assembly.GetEntryAssembly();
-    if (entryAssembly != null)
+    if (!string.IsNullOrWhiteSpace(Environment.ProcessPath))
     {
-      string entryLocation = entryAssembly.Location;
-      return RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? entryLocation : entryLocation.Replace(".dll", "");
+      return Environment.ProcessPath;
     }
 
-    // Fallback to executing assembly location
+    // Fallback for hosts where ProcessPath might be unavailable
+    Assembly? entryAssembly = Assembly.GetEntryAssembly();
+    if (entryAssembly != null && !string.IsNullOrWhiteSpace(entryAssembly.Location))
+    {
+      string entryLocation = entryAssembly.Location;
+      return RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? entryLocation : StripDllSuffix(entryLocation);
+    }
+
     string fallbackLocation = Assembly.GetExecutingAssembly().Location;
     return RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
       ? fallbackLocation
-      : fallbackLocation.Replace(".dll", "");
+      : StripDllSuffix(fallbackLocation);
   }
 
-  private async Task<(int exitCode, string stdout, string stderr)> RunProcessAsync(string fileName, string arguments)
+  private static string StripDllSuffix(string path)
+  {
+    return path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+      ? path[..^4]
+      : path;
+  }
+
+  private static async Task<(int exitCode, string stdout, string stderr)> RunProcessAsync(
+    string fileName,
+    params string[] arguments)
   {
     using Process process = new();
     process.StartInfo.FileName = fileName;
-    process.StartInfo.Arguments = arguments;
     process.StartInfo.UseShellExecute = false;
     process.StartInfo.RedirectStandardOutput = true;
     process.StartInfo.RedirectStandardError = true;
     process.StartInfo.CreateNoWindow = true;
+
+    foreach (string arg in arguments)
+    {
+      process.StartInfo.ArgumentList.Add(arg);
+    }
 
     StringBuilder stdout = new();
     StringBuilder stderr = new();
@@ -433,3 +473,4 @@ public class StartupManager : IStartupManager
     return (process.ExitCode, stdout.ToString(), stderr.ToString());
   }
 }
+
